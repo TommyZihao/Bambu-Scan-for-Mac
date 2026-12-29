@@ -1,0 +1,41 @@
+#!/bin/bash
+# No Wine, GPU SDK downloads, Mac application or scanner are required.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ $# != 0 && ( $# != 2 || "$1" != --pair || ! -d "$2" ) ]]; then
+    echo "Usage: ./build.sh [--pair existing-scratch-directory]" >&2
+    exit 2
+fi
+WORK=$(mktemp -d ./build.XXXXXXXX)
+cleanup() {
+    python3 - "$WORK" <<'PYEND'
+from pathlib import Path
+import sys
+work = Path(sys.argv[1])
+for filename in ['cudart64_12_unix.c', 'cudart64_12.so','cudart64_12_unix.c.rej']:
+    (work / filename).unlink(missing_ok=True)
+work.rmdir()
+PYEND
+}
+trap cleanup EXIT
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then
+    SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+fi
+patch -s -p1 -o "$WORK/cudart64_12_unix.c" source/cudart64_12_unix.c <fairshare.patch
+[[ "$(git hash-object "$WORK/cudart64_12_unix.c")" == 'b716c8b104fb7102a26d04af34741b7c988db829' ]] || { echo "Unexpected PR #26 source" >&2; exit 1; }
+
+build_library() {
+    clang -arch x86_64 -O2 -Wall -Wextra -dynamiclib -Isource -isysroot "$SDK" -mmacosx-version-min=26.0 \
+        "$1" -o "$WORK/cudart64_12.so" -lpthread -Wl,-install_name,@rpath/cudart64_12.so
+    codesign --force --sign - --options runtime "$WORK/cudart64_12.so"
+    codesign --verify --strict "$WORK/cudart64_12.so"
+    mv "$WORK/cudart64_12.so" "$2"
+    shasum -a 256 "$2"
+}
+if [[ $# == 0 ]]; then
+    build_library "$WORK/cudart64_12_unix.c" ./cudart64_12.so
+else
+    build_library source/cudart64_12_unix.c "$2/original.so"
+    build_library "$WORK/cudart64_12_unix.c" "$2/fair.so"
+fi

@@ -1,0 +1,54 @@
+import AppKit
+
+enum Launcher {
+    @MainActor static func open(_ url: URL, environment: [String:String], done: @escaping (Error?) -> Void) {
+        guard !Runtime.isRunning else {
+            done(HelperFailure("Bambu Scan 已运行。请先保存项目并退出，再切换配置。"))
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.createsNewApplicationInstance = false
+        config.environment = environment
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+            DispatchQueue.main.async {
+                done(error ?? (app == nil ? HelperFailure("未能启动 Bambu Scan。") : nil))
+            }
+        }
+    }
+
+    /// Maintenance commands deliberately never download or install applications.
+    @MainActor static func commandLine() {
+        let args = CommandLine.arguments
+        guard args.count == 2, ["--check","--prepare","--stats","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
+        do {
+            if args[1] == "--stats" {
+                guard let s = ScanStats.recent(base:Runtime.base) else {throw HelperFailure("暂无可用的激光扫描记录。")}
+                print(s.csv,terminator:"")
+                exit(0)
+            }
+            let mac = S1Install.findMac()
+            print("\(Runtime.metal?.name ?? "未知 GPU") · \(Runtime.ram) GB · \(Device.status())")
+            print("Rosetta=\(Runtime.rosetta) macport=\(mac != nil) exe=\(Runtime.hasEXE) running=\(Runtime.isRunning) bridge=\(Runtime.verifiedBridge(in:Runtime.root))")
+            guard let mac else {throw HelperFailure("缺少匹配的兼容层。")}
+            if args[1] == "--check" {
+                try Runtime.ensurePrerequisites(0)
+                guard Runtime.hasEXE,try Runtime.checksum(Runtime.exe) == Runtime.appDigest else {throw HelperFailure("拓竹软件版本不匹配。")}
+                exit(0)
+            }
+            let profile: Profile = args[1] == "--launch-original" ? .original : args[1] == "--launch-safe" ? .safe : .tuned
+            let env = try Runtime.checkLaunch(profile,mac:mac)
+            if args[1] == "--prepare" { print("独立运行目录校验通过。");exit(0) }
+            open(mac, environment:env) { error in
+                if let error {print(error.localizedDescription);exit(1)}
+                print("已请求启动 · \(profile.label)")
+                exit(0)
+            }
+            RunLoop.main.run(until:Date().addingTimeInterval(60))
+            throw HelperFailure("等待启动超时。请查看兼容层窗口。")
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
+    }
+}

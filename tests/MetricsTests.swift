@@ -1,0 +1,207 @@
+// Offline tests. Run from the checkout with
+// swiftc -swift-version 5 src/Metrics.swift tests/MetricsTests.swift -o "$TMPDIR/metrics-tests"
+// "$TMPDIR/metrics-tests"
+import Foundation
+
+private struct Failure: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String,
+                   line: Int = #line) throws {
+    if !condition() { throw Failure(description: "line \(line): \(message)") }
+}
+
+private let a = "2028-02-29 10:00:01.000"
+private let b = "2028-02-29 10:00:01.050"
+private let c = "2028-02-29 10:00:01.100"
+private let stop = "2028-02-29 10:00:02.150"
+
+private func frame(_ time: String, _ id: Int) -> String {
+    "[2027] [\(time)] [info] laser3d num(src) = 200, frame id = \(id)\r\n"
+}
+
+private func marker(_ time: String, _ id: Int, _ count: Int) -> String {
+    "[40] [\(time)] [info] mark_stitch num = \(count), frame id = \(id)\n"
+}
+
+private func miss(_ time: String) -> String {
+    "[40] [\(time)] [error] mark match fail, code = -3, description = example\n"
+}
+
+private func point(_ time: String, _ count: Int) -> String {
+    "prefix [\(time)] [SubWinScanInfoPanel.cpp:SlotUpdateScanPointCount:1704] [ScanPointCount] source=panel count=\(count)\n"
+}
+
+private func pause(_ time: String) -> String {
+    "[\(time)] [WorkScan.cpp:SetScanStatus:1571] Scan status changed from 7 to 8\n"
+}
+
+private struct Fixture {
+    let base: URL
+    private let logs: URL
+    let laser: URL
+    let matches: URL
+    let wine: URL
+
+    init() throws {
+        base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("S1 metrics test \(UUID().uuidString)")
+        logs = base.appendingPathComponent("WinePrefix/drive_c/users")
+            .appendingPathComponent(NSUserName()).appendingPathComponent("AppData/Local/BambuScan/Log")
+        let session = logs.appendingPathComponent("20280229_100000")
+        laser = session.appendingPathComponent("plugin_identify_reconstruct.log")
+        matches = session.appendingPathComponent("plugin_match.log")
+        wine = base.appendingPathComponent("Logs/wine.log")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
+    func write(_ text: String, to path: URL) throws {
+        try Data(text.utf8).write(to: path)
+    }
+
+    func otherSession(_ name: String, _ text: String) throws {
+        let dir = logs.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try write(text, to: dir.appendingPathComponent(laser.lastPathComponent))
+    }
+
+    func stats() throws -> ScanStats {
+        guard let sample = ScanStats.recent(base: base) else {
+            throw Failure(description: "a laser segment was expected")
+        }
+        return sample
+    }
+}
+
+@main
+private enum MetricsTests {
+    static func main() {
+        do {
+            try run()
+        } catch {
+            FileHandle.standardError.write(Data("MetricsTests failed: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func test(_ name: String, _ body: (Fixture) throws -> Void) throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        try body(f)
+        print("PASS \(name)")
+    }
+
+    private static func run() throws {
+        try test("empty folder, non-laser data and incomplete input") { f in
+            try check(ScanStats.recent(base: f.base) == nil, "empty folder became a scan")
+            try f.write("[\(a)] laser3d num(filter) = 2, frame id = 12\n" +
+                        "[\(b)] frame rate = 60\n" + frame(c, 1).trimmingCharacters(in: .newlines), to: f.laser)
+            try check(ScanStats.recent(base: f.base) == nil, "partial or unrelated row counted")
+        }
+        try test("timestamps, skipped IDs, matching window and delayed point updates") { f in
+            try f.write(frame(a, 7) + frame(b, 8) + frame(c, 10), to: f.laser)
+            try f.write(marker(a, 7, 2) + miss(a) + marker(b, 8, 6) + marker(b, 9, 90) +
+                        marker(c, 10, 5) + marker(stop, 10, 40) + miss(stop), to: f.matches)
+            try f.write(point("2028-02-29 10:00:00.200", 700) + point(b, 20) +
+                        point("2028-02-29 10:00:01.500", 60) + pause(stop) +
+                        point("2028-02-29 10:00:03.000", 900), to: f.wine)
+            let s = try f.stats()
+            try check(s.start == a && s.end == c && s.frames == 3, "wrong sequence")
+            try check(abs(s.seconds - 0.1) < 0.0001 && abs(s.fps - 20) < 0.0001, "invented a skipped frame")
+            try check(s.markerMax == 6 && s.failures == 1 && s.pointPeak == 60 && s.complete, "wrong join")
+        }
+        try test("failed marker tracking still has reconstruction frames") { f in
+            try f.write(frame(a, 1) + frame(b, 2), to: f.laser)
+            try f.write(marker(a, 1, 0) + miss(a) + marker(b, 2, 1) + miss(b), to: f.matches)
+            try f.write(point("2028-02-29 10:00:00.300", 0) + pause(stop), to: f.wine)
+            let s = try f.stats()
+            try check(s.complete && s.frames == 2 && s.failures == 2 && s.markerMax == 1 && s.pointPeak == 0,
+                      "zero points must be distinguishable from missing point data")
+        }
+        try test("live update, duplicate laser row, missing companion files") { f in
+            try f.write(frame(a, 4) + frame(a, 4) + frame(b, 5).trimmingCharacters(in: .newlines), to: f.laser)
+            let s = try f.stats()
+            try check(s.frames == 1 && s.seconds == -1 && s.fps == -1, "incomplete last frame")
+            try check(s.markerMax == -1 && s.failures == -1 && s.pointPeak == -1 && !s.complete, "false success")
+            try f.write(frame(a, 4) + frame(a, 4) + frame(b, 5), to: f.laser)
+            try f.write(marker(a, 4, 2) + marker(b, 5, 3), to: f.matches)
+            try f.write(point(a, 4) + "[\(stop)] Scan status changed from 7 to 7\n", to: f.wine)
+            let updated = try f.stats()
+            try check(updated.frames == 2 && updated.failures == 0 && !updated.complete, "false stop while running")
+        }
+        try test("missing and duplicate match IDs cannot cancel each other") { f in
+            try f.write(frame(a, 2) + frame(b, 3), to: f.laser)
+            try f.write(marker(a, 2, 5) + marker(a, 2, 5), to: f.matches)
+            try f.write(pause(stop), to: f.wine)
+            let s = try f.stats()
+            try check(!s.complete && s.failures == -1, "match counters concealed a missing ID")
+            try f.write(marker(a, 2, 5) + marker(b, 3, 1) + miss(b) + miss(b) + miss(b), to: f.matches)
+            let irregular = try f.stats()
+            try check(!irregular.complete && irregular.failures == -1, "more failures than frames")
+        }
+        try test("frame sequence reset, inactivity gap and session fallback") { f in
+            try f.write(frame(a, 55) + frame(b, 0) + frame(c, 1), to: f.laser)
+            try f.otherSession("20280301_000000", "")
+            try f.otherSession("99999999_manual", frame(stop, 1))
+            let s = try f.stats()
+            try check(s.start == b && s.frames == 2, "old frame carried over")
+            try f.write(frame(a, 55) + frame(b, 56) + frame(stop, 57), to: f.laser)
+            let newest = try f.stats()
+            try check(newest.frames == 1 && newest.start == stop, "a gap over one second must split the scan")
+            try f.otherSession("20280301_000000", frame("2028-03-01 00:00:00.020", 3))
+            let other = try f.stats()
+            try check(other.start.hasPrefix("2028-03-01"), "older session took priority")
+        }
+        try test("workers log neighboring frame IDs in reverse order") { f in
+            try f.write(frame(a, 10) + frame(b, 12) + frame(b, 11) + frame(c, 13), to: f.laser)
+            try f.write(marker(a, 10, 1) + marker(b, 12, 3) + marker(b, 11, 6) + miss(b) + marker(c, 13, 4), to: f.matches)
+            try f.write(point(c, 50) + pause(stop), to: f.wine)
+            let s = try f.stats()
+            try check(s.complete && s.frames == 4 && s.failures == 1 && s.markerMax == 6, "worker reorder split a scan")
+            try check(abs(s.fps - 30) < 0.0001 && s.pointPeak == 50, "wrong rate or peak")
+        }
+        try test("report failures inside last ten seconds only") { f in
+            var laser = "", markers = ""
+            for n in 0...12 {
+                let t = String(format:"2028-02-29 10:00:%02d.000", n)
+                laser += frame(t,n)
+                markers += marker(t,n,7)
+                if n == 0 || n == 10 || n == 12 {markers += miss(t)}
+            }
+            try f.write(laser, to:f.laser)
+            try f.write(markers, to:f.matches)
+            try f.write(point(b,10) + pause("2028-02-29 10:00:13.000"), to:f.wine)
+            let s = try f.stats()
+            try check(s.complete && s.failures == 3 && s.tailFailures == 2 && s.advice != nil, "incorrect tail")
+        }
+        try test("leap day, year transition and malformed numbers") { f in
+            for (before, after) in [("2028-02-29", "2028-03-01"), ("2028-12-31", "2029-01-01")] {
+                try f.write(frame(before + " 23:59:59.990", 0) + frame(after + " 00:00:00.010", 1) +
+                            frame("2029-02-29 00:00:00.015", 2) + frame("2029-04-31 00:00:00.020", 3) +
+                            frame("2029-05-01 24:00:00.020", 4) + frame(a, -1) + frame(b, Int.max) +
+                            "[\(c)] laser3d num(src) = 4, frame id = 0bad\n", to: f.laser)
+                let s = try f.stats()
+                try check(s.frames == 2 && abs(s.fps - 50) < 0.0001, "invalid calendar/time or ID accepted")
+            }
+        }
+        try test("chunk-crossing records, oversized lines and malformed bytes") { f in
+            // First timestamp crosses the backwards reader's 256 KiB boundary.
+            let second = frame(b, 2)
+            let pad = 256 * 1024 - second.utf8.count - frame(a, 1).utf8.count + 13
+            var data = Data((frame(a, 1) + second).utf8)
+            data.append(Data(repeating: 0xff, count: pad - 1))
+            data.append(10)
+            try data.write(to: f.laser)
+            let s = try f.stats()
+            try check(s.frames == 2 && s.end == b, "split line lost at boundary")
+        }
+        try test("symlinked logs are not followed") { f in
+            let dummy = f.base.appendingPathComponent("not-a-log")
+            try f.write(frame(a, 1), to: dummy)
+            try FileManager.default.createSymbolicLink(at: f.laser, withDestinationURL: dummy)
+            try check(ScanStats.recent(base: f.base) == nil, "symlink was followed")
+        }
+    }
+}
