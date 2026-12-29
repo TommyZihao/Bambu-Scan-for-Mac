@@ -1,0 +1,11 @@
+--- a/cudart64_12_unix.c
++++ b/cudart64_12_unix.c
+@@ -833,6 +833,8 @@
+ static inline size_t contiguous_2d_bytes(uintptr_t dst, uint64_t dpitch,
+                                          uintptr_t src, uint64_t spitch,
+                                          uint64_t width, uint64_t rows) {
++    /* Limit coalescing to narrow rows. Wider rows retain the upstream loop. */
++    if (width > 512) return 0;
+     if (!dst || !src || !width || rows < 2 || dpitch != width || spitch != width ||
+         rows > SIZE_MAX / width) return 0;
+     size_t bytes = (size_t)(width * rows);

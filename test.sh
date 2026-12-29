@@ -13,3 +13,5 @@ build/test-live
 swiftc -swift-version 5 -O -warnings-as-errors src/ProjectBackup.swift tests/ProjectBackupTests.swift -o build/test-backup
 build/test-backup
 ./bridge/bench.sh
+./bridge/contiguous-test.sh
+./bridge/ipc_writev_test.sh

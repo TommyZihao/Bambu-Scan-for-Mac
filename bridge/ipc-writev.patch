@@ -1,0 +1,72 @@
+--- a/bambuscan_unix_ipc.h
++++ b/bambuscan_unix_ipc.h
+@@ -5,6 +5,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <pthread.h>
+ #include <spawn.h>
+ #include <stdio.h>
+@@ -12,6 +13,7 @@
+ #include <string.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/uio.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+ 
+@@ -55,9 +57,36 @@
+             if (errno == EINTR) continue;
+             return -1;
+         }
++        if (n == 0) { errno = EPIPE; return -1; }
+         off += (size_t)n;
+     }
+     return 0;
++}
++
++/* Caller holds the connection lock. Send one header and its payload together
++ * without copying either. A short write is progress, not a new request. */
++static inline int bs_ipc_write_request(int fd, const BsMsgHeader *hdr, const void *payload) {
++    const size_t head = sizeof(*hdr), len = hdr->payload_size;
++    if (!len) return bs_ipc_write_full(fd, hdr, head);
++    /* Keep the separate writes for sizes exceeding Darwin's writev limit. */
++    if (len > INT_MAX - head) {
++        if (bs_ipc_write_full(fd, hdr, head) != 0) return -1;
++        return bs_ipc_write_full(fd, payload, len);
++    }
++
++    struct iovec parts[2] = { { (void *)hdr, head }, { (void *)payload, len } };
++    ssize_t n;
++    do { n = writev(fd, parts, 2); } while (n < 0 && errno == EINTR);
++    if (n < 0) return -1;
++    if (n == 0) { errno = EPIPE; return -1; }
++    size_t sent = (size_t)n;
++    if (sent == head + len) return 0;
++    if (sent < head) {
++        if (bs_ipc_write_full(fd, (const uint8_t *)hdr + sent, head - sent) != 0) return -1;
++        sent = head;
++    }
++    size_t used = sent - head;
++    return bs_ipc_write_full(fd, (const uint8_t *)payload + used, len - used);
+ }
+ 
+ static inline int bs_ipc_read_full_with_fd(int fd, void *buf, size_t len, int *out_fd) {
+@@ -232,14 +261,12 @@
+     hdr.request_id = ++c->next_req_id;
+     hdr.payload_size = req_len;
+ 
+-    if (bs_ipc_write_full(c->fd, &hdr, sizeof(hdr)) != 0 ||
+-        (req_len > 0 && bs_ipc_write_full(c->fd, req_payload, req_len) != 0)) {
++    if (bs_ipc_write_request(c->fd, &hdr, req_payload) != 0) {
+         close(c->fd);
+         c->fd = -1;
+         /* Retry once on broken pipe */
+         if (bs_ipc_ensure_connected_env(c, preferred_env) != 0 ||
+-            bs_ipc_write_full(c->fd, &hdr, sizeof(hdr)) != 0 ||
+-            (req_len > 0 && bs_ipc_write_full(c->fd, req_payload, req_len) != 0)) {
++            bs_ipc_write_request(c->fd, &hdr, req_payload) != 0) {
+             if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+             pthread_mutex_unlock(&c->lock);
+             return -1;

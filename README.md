@@ -4,7 +4,7 @@
 
 **拓竹 S1 三维扫描仪的 Mac 启动助手**。在 Apple 芯片 Mac 上准备兼容环境、启动 Bambu Scan、查看设备和运行负载，并在本机备份和恢复项目。
 
-[下载 1.1.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.1.0/S1-Scan-for-Mac-1.1.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.1.0) · [实测报告](docs/TESTING.md)
+[下载 1.1.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.1.0/S1-Scan-for-Mac-1.1.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.1.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md)
 
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
 

@@ -1,0 +1,127 @@
+--- a/cudart64_12_unix.c
++++ b/cudart64_12_unix.c
+@@ -15,6 +15,10 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++/* Diagnostic build only. Emit call labels, never buffers or addresses. */
++#define COUNT(tag) ((void)write(2, "S1CNT " tag "\n", sizeof("S1CNT " tag "\n") - 1))
++__attribute__((constructor)) static void trace_loaded(void) { COUNT("loaded"); }
++
+ /* Standard CUDA error codes */
+ enum {
+     BS_CUDA_SUCCESS                        = 0,
+@@ -402,6 +406,9 @@
+     if (!sb || sb->op_count == 0) return BS_CUDA_SUCCESS;
+     BsBatchHeader *hdr = (BsBatchHeader *)sb->buf;
+     hdr->stream_id = sb->stream_id;
++    if (sync_after) COUNT("batch_wait");
++    else COUNT("batch_async");
++    if (sb->op_count == 1) COUNT("singleton");
+     hdr->op_count = sb->op_count;
+     hdr->sync_after = sync_after ? 1u : 0u;
+ 
+@@ -590,6 +597,7 @@
+ static void reset_arrays_locked(void);
+ 
+ static int unix_init(void *args) {
++    COUNT("init");
+     CudartInitArgs *a = (CudartInitArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = ensure_engine_ready_locked();
+@@ -782,6 +790,7 @@
+ }
+ 
+ static int unix_alloc(void *args) {
++    COUNT("alloc");
+     CudartAllocArgs *a = (CudartAllocArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     uint64_t cpu_ptr = 0;
+@@ -801,6 +810,7 @@
+ }
+ 
+ static int unix_memcpy(void *args) {
++    COUNT("memcpy");
+     CudartMemcpyArgs *a = (CudartMemcpyArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = ensure_engine_ready_locked();
+@@ -864,6 +874,7 @@
+                                 uint64_t width, uint64_t rows) {
+     size_t bytes = contiguous_2d_bytes((uintptr_t)dst, dpitch, (uintptr_t)src, spitch, width, rows);
+     if (bytes) {
++        COUNT("coalesced");
+         memmove(dst, src, bytes);
+         return;
+     }
+@@ -873,6 +884,7 @@
+ }
+ 
+ static int unix_memcpy_2d(void *args) {
++    COUNT("memcpy_2d");
+     CudartMemcpy2DArgs *a = (CudartMemcpy2DArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
+@@ -887,6 +899,7 @@
+ }
+ 
+ static int unix_memset(void *args) {
++    COUNT("memset");
+     CudartMemsetArgs *a = (CudartMemsetArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = ensure_engine_ready_locked();
+@@ -947,6 +960,7 @@
+ }
+ 
+ static int unix_register_fatbin(void *args) {
++    COUNT("register_fatbin");
+     CudartRegisterFatbinArgs *a = (CudartRegisterFatbinArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = ensure_engine_ready_locked();
+@@ -1286,6 +1300,7 @@
+ }
+ 
+ static int unix_launch_kernel(void *args) {
++    COUNT("launch_kernel");
+     CudartLaunchArgs *a = (CudartLaunchArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     KernelRec *kr = lookup_kernel_by_host(a->func);
+@@ -1457,6 +1472,7 @@
+ }
+ 
+ static int unix_stream_sync(void *args) {
++    COUNT("stream_sync");
+     CudartStreamArgs *a = (CudartStreamArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     a->cuda_err = flush_stream_locked(a->stream_handle, 1);
+@@ -1465,6 +1481,7 @@
+ }
+ 
+ static int unix_device_sync(void *args) {
++    COUNT("device_sync");
+     CudartStreamArgs *a = (CudartStreamArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     a->cuda_err = flush_all_streams_locked(1);
+@@ -1507,6 +1524,7 @@
+ }
+ 
+ static int unix_event_record(void *args) {
++    COUNT("event_record");
+     CudartEventArgs *a = (CudartEventArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     int err = flush_stream_locked(a->stream_handle, 0);
+@@ -1525,6 +1543,7 @@
+ }
+ 
+ static int unix_event_sync(void *args) {
++    COUNT("event_sync");
+     CudartEventArgs *a = (CudartEventArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     flush_all_streams_locked(0);
+@@ -1713,6 +1732,7 @@
+ }
+ 
+ static int unix_memcpy_2d_array(void *args) {
++    COUNT("memcpy_2d_array");
+     CudartArrayCopyArgs *a = (CudartArrayCopyArgs *)args;
+     pthread_mutex_lock(&g_lock);
+     flush_all_streams_locked(1);
