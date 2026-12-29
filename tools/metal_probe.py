@@ -62,6 +62,9 @@ def build(folder, variants, counters=False):
         w = folder/name
         shutil.copytree(BRIDGE/"source", w)
         patches = ["fairshare", *PATCHES.get(name, [])]
+        if name == "profile":
+            shutil.copyfile(BRIDGE/"profile.h", w/"profile.h")
+            patches.append("profile")
         if counters:
             patches.append("count")
         for patch in patches:
@@ -93,6 +96,8 @@ def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None):
                BAMBUSCAN_METAL_CACHE=str(folder/"cache"), BAMBUSCAN_WLAN_SOCK=str(folder/"wlan.sock"),
                BAMBUSCAN_WLAN_PROFILES=str(folder/"profiles"),
                BAMBUSCAN_WLAN_PROFILES_DIR=str(folder/"profiles"), MTL_SHADER_VALIDATION="0")
+    if variant == "profile":
+        env["S1_BRIDGE_TRACE_DIR"] = str(folder)
     if variant in ("cold", "arm_cold"):
         env["BAMBUSCAN_GPU_KEEPWARM"] = "0"
     with (folder/"engine.log").open("wb") as log:
@@ -177,7 +182,11 @@ def main():
                       help="Compare x86 and arm64 clients with a direct Metal reference.")
     mode.add_argument("--verify-counters", action="store_true",
                       help="Validate an instrumented library on a fixed workload without reporting timing.")
+    mode.add_argument("--profile", action="store_true",
+                      help="Check the timing build against the unmodified fair baseline.")
     args = parser.parse_args()
+    if args.profile:
+        args.variants = ["fair", "profile"]
     if args.verify_counters:
         verify_counters(engine_path())
         return
@@ -206,6 +215,9 @@ def main():
                 print(r+1, name, flush=True)
                 output = run_probe(engine, folder, name, binaries[name], args.samples, args.reference)
                 rows = parse_rows(output, args.samples, args.reference)
+                if name == "profile":
+                    from profile_report import verify_control
+                    verify_control(folder, args.samples)
                 if expected is None:
                     expected = set(rows)
                 elif set(rows) != expected:

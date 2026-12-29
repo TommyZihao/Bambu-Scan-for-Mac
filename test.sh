@@ -15,3 +15,5 @@ build/test-backup
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh
+python3 -B tests/test_scan_windows.py
+python3 -B tests/test_live_profile.py

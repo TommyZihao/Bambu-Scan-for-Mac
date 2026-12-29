@@ -9,6 +9,7 @@ __pycache__/
 *.app/
 *.exe
 *.log
+*.s1trace
 *.epj
 *.bspr
 *.enc
