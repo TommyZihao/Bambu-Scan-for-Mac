@@ -23,23 +23,28 @@ struct ScanStats: Sendable {
         return nil
     }
 
-    /// Run on a background queue. No polling, process control, or writes here.
-    static func recent(base: URL) -> ScanStats? {
+    /// The monitor must check the same fallback sessions as the parser. A newly
+    /// opened session can already have plugin headers but no reconstruction frames.
+    static func sessions(root: URL) -> [URL] {
         let fm = FileManager.default
-        let root = base.resolvingSymlinksInPath()
         let logs = root.appendingPathComponent("WinePrefix/drive_c/users")
             .appendingPathComponent(NSUserName()).appendingPathComponent("AppData/Local/BambuScan/Log")
-        guard logs.resolvingSymlinksInPath().path.hasPrefix(root.path + "/"),
-              let children = try? fm.contentsOfDirectory(at: logs, includingPropertiesForKeys: nil) else { return nil }
-        let names = children.map(\.lastPathComponent).filter {
+        guard logs.resolvingSymlinksInPath().path == logs.path,
+              let children = try? fm.contentsOfDirectory(atPath: logs.path) else { return [] }
+        let names = children.filter {
             $0.utf8.count == 15 && $0.utf8.enumerated().allSatisfy { i, c in i == 8 ? c == 95 : (48...57).contains(c) }
         }.sorted(by: >)
-        for name in names.prefix(32) {
-            let dir = logs.appendingPathComponent(name)
+        return names.prefix(32).map { logs.appendingPathComponent($0, isDirectory: true) }
+    }
+
+    /// Run on a background queue. No polling, process control, or writes here.
+    static func recent(base: URL) -> ScanStats? {
+        let root = base.resolvingSymlinksInPath()
+        for dir in sessions(root: root) {
             let laser = dir.appendingPathComponent("plugin_identify_reconstruct.log")
             var begin = "", finish = ""
             var first = 0, last = 0
-            var ids = Set<Int>()
+            var ids = [Int: (milliseconds: Int, text: String)]()
             var previousID: Int?
             let coverage = tail(laser, root: root, cap: 24 << 20) { line in
                 guard line.integer(after: "laser3d num(src) = ") != nil, let id = line.integer(after: "frame id = "),
@@ -49,8 +54,8 @@ struct ScanStats: Sendable {
                     if id == prev && ms == first { return true }
                     // Parallel reconstruction can log adjacent IDs out of order, including
                     // at identical timestamps. Do not split a scan on small local swaps.
-                    let shuffled = id > prev && id - prev <= 8 && abs(first - ms) <= 100 && !ids.contains(id)
-                    if (id >= prev && !shuffled) || ids.contains(id) || first - ms > 1000 || ms > first + 100 { return false }
+                    let shuffled = id > prev && id - prev <= 8 && abs(first - ms) <= 100 && ids[id] == nil
+                    if (id >= prev && !shuffled) || ids[id] != nil || first - ms > 1000 || ms > first + 100 { return false }
                 }
                 if previousID == nil || ms > last {
                     finish = stamp.text
@@ -58,11 +63,42 @@ struct ScanStats: Sendable {
                 }
                 if previousID == nil || ms <= first { begin = stamp.text; first = ms }
                 previousID = id
-                ids.insert(id)
+                ids[id] = stamp
                 return true
             }
             guard !ids.isEmpty else { continue }
 
+            var peak = -1, stopped = false, sawStatus = false
+            var resumed = 0
+            let wine = root.appendingPathComponent("Logs/wine.log")
+            let pointRead = tail(wine, root: root, cap: 12 << 20) { line in
+                let status = line.scanStatus
+                let points = line.has("SlotUpdateScanPointCount:1704]")
+                guard status != nil || points, let ms = line.timestamp?.milliseconds else { return true }
+                if ms < first - 1_200 { return false }
+                if let status {
+                    // Leaving an already paused session preserves its historical statistics.
+                    // backupWindow still requires the current state to be paused.
+                    if !sawStatus && !(status.from == 8 && status.to == 0) {
+                        sawStatus = true
+                        stopped = status.from == 7 && status.to != 7 && ms >= last && ms <= last + 5_000
+                    }
+                    // A quick pause/resume can preserve sequential frame IDs.
+                    if status.to == 7 && status.from != 7 && ms <= last {
+                        resumed = ms
+                        return false
+                    }
+                }
+                if points && ms <= last + 1_100, let n = line.integer(after: " count="),
+                   ms >= first - 100 || n == 0 { peak = max(peak, n) }
+                return true
+            }
+            if resumed > first {
+                ids = ids.filter { $0.value.milliseconds >= resumed }
+                guard let earliest = ids.values.min(by: { $0.milliseconds < $1.milliseconds }) else { continue }
+                first = earliest.milliseconds
+                begin = earliest.text
+            }
             var high = -1, failed = 0, tailFailed = 0, duplicate = false
             var matchedIDs = Set<Int>()
             let matches = dir.appendingPathComponent("plugin_match.log")
@@ -70,9 +106,9 @@ struct ScanStats: Sendable {
                 let marker = line.integer(after: "mark_stitch num = ")
                 let missed = line.has("mark match fail, code =")
                 guard marker != nil || missed, let ms = line.timestamp?.milliseconds else { return true }
-                if ms < first - 75 { return false }
+                if ms < max(first - 75, resumed) { return false }
                 if ms > last + 600 { return true }
-                if let n = marker, let id = line.integer(after: "frame id = "), ids.contains(id) {
+                if let n = marker, let id = line.integer(after: "frame id = "), ids[id] != nil {
                     high = max(high, n)
                     if !matchedIDs.insert(id).inserted { duplicate = true }
                 }
@@ -80,19 +116,6 @@ struct ScanStats: Sendable {
                     failed += 1
                     if ms >= last - 10_000 { tailFailed += 1 }
                 }
-                return true
-            }
-            var peak = -1, stopped = false
-            let wine = root.appendingPathComponent("Logs/wine.log")
-            let pointRead = tail(wine, root: root, cap: 12 << 20) { line in
-                let next = line.integer(after: "Scan status changed from 7 to ")
-                let pause = next != nil && next != 7
-                let points = line.has("SlotUpdateScanPointCount:1704]")
-                guard pause || points, let ms = line.timestamp?.milliseconds else { return true }
-                if ms < first - 1_200 { return false }
-                if pause && ms >= last && ms <= last + 5_000 { stopped = true }
-                if points && ms <= last + 1_100, let n = line.integer(after: " count="),
-                   ms >= first - 100 || n == 0 { peak = max(peak, n) }
                 return true
             }
             let duration = Double(last - first) / 1000
@@ -111,9 +134,47 @@ struct ScanStats: Sendable {
         return nil
     }
 
+    /// Require a fresh 7 -> 8 transition from this scan. Always consult the live
+    /// log, including on retries, because scanning may have since resumed.
+    func backupWindow(base: URL, since: Date, now: Date = Date()) -> ClosedRange<Date>? {
+        guard frames > 0, start <= end else { return nil }
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.calendar = Calendar(identifier: .gregorian)
+        clock.timeZone = .current
+        clock.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        clock.isLenient = false
+        func date(_ text: String) -> Date? {
+            guard let value = clock.date(from: text), clock.string(from: value) == text else { return nil }
+            return value
+        }
+        guard let first = date(start), let last = date(end), since <= first, first <= last, last <= now,
+              now.timeIntervalSince(last) <= 95 else { return nil }
+        let root = base.resolvingSymlinksInPath()
+        let wine = root.appendingPathComponent("Logs/wine.log")
+        var pause: Date?
+        let read = Self.tail(wine, root: root, cap: 12 << 20, requireLineEnd: true) { line in
+            guard line.has("Scan status changed from ") else { return true }
+            guard let status = line.scanStatus, let stamp = line.timestamp else { pause = nil; return false }
+            if pause != nil {
+                // Another transition after the last frame belongs to a different scan.
+                if stamp.text > start { pause = nil }
+                return false
+            }
+            guard status.from == 7, status.to == 8, let time = date(stamp.text),
+                  time >= last, time <= now, time.timeIntervalSince(last) <= 5,
+                  now.timeIntervalSince(time) <= 90 else { return false }
+            pause = time
+            return true
+        }
+        guard read, let pause else { return nil }
+        return first...pause.addingTimeInterval(15)
+    }
+
     /// Read complete lines newest first. Ignore an unfinished final line, avoid
     /// mmap of live files, and stop as soon as we have crossed the scan boundary.
-    private static func tail(_ file: URL, root: URL, cap: Int, _ consume: (LogLine) -> Bool) -> Bool {
+    private static func tail(_ file: URL, root: URL, cap: Int, requireLineEnd: Bool = false,
+                             _ consume: (LogLine) -> Bool) -> Bool {
         guard file.resolvingSymlinksInPath().path == file.path,
               file.path.hasPrefix(root.path + "/"),
               (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
@@ -121,6 +182,7 @@ struct ScanStats: Sendable {
         defer { try? reader.close() }
         do {
             var offset = try reader.seekToEnd()
+            let endOffset = offset
             let floor = offset > UInt64(cap) ? offset - UInt64(cap) : 0
             var fragment = Data()
             var hasLF = false
@@ -129,6 +191,7 @@ struct ScanStats: Sendable {
                 offset -= UInt64(count)
                 try reader.seek(toOffset: offset)
                 guard var data = try reader.read(upToCount: count), data.count == count else { return false }
+                if requireLineEnd && offset + UInt64(count) == endOffset && data.last != 10 { return false }
                 if !fragment.isEmpty { data.append(fragment) }
                 let scanning = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
                     var end = raw.count
@@ -164,6 +227,13 @@ private struct LogLine {
         return start.distance(to: UnsafeRawPointer(p)) + key.utf8CodeUnitCount
     }
     func has(_ key: StaticString) -> Bool { after(key) != nil }
+    var scanStatus: (from: Int, to: Int)? {
+        guard let index = after("Scan status changed from ") else { return nil }
+        let fields = String(decoding: bytes[index...], as: UTF8.self).split(whereSeparator: { $0.isWhitespace })
+        guard fields.count == 3, fields[1] == "to", let from = Int(fields[0]), let to = Int(fields[2]),
+              String(from) == fields[0], String(to) == fields[2], from >= 0, to >= 0 else { return nil }
+        return (from, to)
+    }
     func integer(after key: StaticString) -> Int? {
         guard let i = after(key) else { return nil }
         var n = 0, j = i

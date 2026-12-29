@@ -10,6 +10,10 @@ struct HelperFailure: LocalizedError {
 }
 enum Profile: Int, CaseIterable, Identifiable {
     case tuned, safe, original
+    static func recommended(memory: Int) -> Profile {
+        // Conservative default on smaller unified-memory systems. Explicit choices always win.
+        memory >= 32 ? .tuned : .safe
+    }
     var id: Int { rawValue }
     var label: String { ["均衡优化","稳健编译","原版设置"][rawValue] }
     var summary:String {

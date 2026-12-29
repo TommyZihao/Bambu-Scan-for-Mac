@@ -37,6 +37,10 @@ private func pause(_ time: String) -> String {
     "[\(time)] [WorkScan.cpp:SetScanStatus:1571] Scan status changed from 7 to 8\n"
 }
 
+private func status(_ time: String, _ change: String) -> String {
+    "[\(time)] [info] [101] [WorkScan.cpp:SetScanStatus:1571] Scan status changed from \(change)\r\n"
+}
+
 private struct Fixture {
     let base: URL
     private let logs: URL
@@ -161,6 +165,67 @@ private enum MetricsTests {
             let s = try f.stats()
             try check(s.complete && s.frames == 4 && s.failures == 1 && s.markerMax == 6, "worker reorder split a scan")
             try check(abs(s.fps - 30) < 0.0001 && s.pointPeak == 50, "wrong rate or peak")
+        }
+        try test("rapid pause and resume separate sequential frame IDs") { f in
+            try f.write(frame(a, 7) + frame(c, 8), to: f.laser)
+            try f.write(marker(a, 7, 20) + miss(a) + marker(c, 8, 6), to: f.matches)
+            let first = point(a, 80) + pause("2028-02-29 10:00:01.020")
+            let second = status(b, "8 to 7") + point(c, 10) + status(stop, "7 to 8")
+            try f.write(first + second, to: f.wine)
+            let s = try f.stats()
+            try check(s.start == c && s.frames == 1 && s.complete, "two scans were merged")
+            try check(s.markerMax == 6 && s.pointPeak == 10 && s.failures == 0, "prior scan contaminated totals")
+            try f.write(first + second + status("2028-02-29 10:00:02.200", "8 to 7"), to: f.wine)
+            let resumed = try f.stats()
+            try check(!resumed.complete, "resumed scan retained a stale pause")
+        }
+        try test("backup window requires a current and still paused segment") { f in
+            try f.write(frame(a, 1) + frame(b, 2), to: f.laser)
+            try f.write(marker(a, 1, 3) + marker(b, 2, 4), to: f.matches)
+            let paused = status(stop, "7 to 8")
+            try f.write(paused + "device heartbeat\n", to: f.wine)
+            let stats = try f.stats()
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+            let first = formatter.date(from: a)!
+            let stopped = formatter.date(from: stop)!
+            let since = first.addingTimeInterval(-60)
+            let now = stopped.addingTimeInterval(5)
+            let expected = first...stopped.addingTimeInterval(15)
+            let window = stats.backupWindow(base: f.base, since: since, now: now)
+            try check(window == expected, "wrong project modification interval")
+            try check(stats.backupWindow(base: f.base, since: first, now: stopped.addingTimeInterval(90)) == expected,
+                      "exact time limits excluded")
+            try check(stats.backupWindow(base: f.base, since: first.addingTimeInterval(0.1), now: now) == nil,
+                      "previous launch was accepted")
+            try check(stats.backupWindow(base: f.base, since: since, now: stopped.addingTimeInterval(90.01)) == nil,
+                      "stale pause was accepted")
+            try check(stats.backupWindow(base: f.base, since: since, now: stopped.addingTimeInterval(-0.5)) == nil,
+                      "future pause was accepted")
+            let later = "2028-02-29 10:00:02.250"
+            try f.write(paused + status(later, "8 to 0"), to: f.wine)
+            let historical = try f.stats()
+            try check(historical.complete, "exit erased a finished scan")
+            try check(historical.backupWindow(base: f.base, since: since, now: now) == nil,
+                      "exited project was backed up")
+            let resumed = status(later, "8 to 7")
+            for invalid in [
+                "", status(a, "7 to 8"), status(stop, "7 to 9"), status(stop, "9 to 8"),
+                status("2028-02-29 10:00:06.500", "7 to 8"), paused + resumed,
+                paused + status(later, "8 to 9"), paused + status(later, "8 to invalid"),
+                paused + resumed + status("2028-02-29 10:00:02.300", "7 to 8"),
+                paused + resumed.trimmingCharacters(in: .newlines),
+                paused + status("2028-02-30 12:00:00.000", "7 to 8")
+            ] {
+                try f.write(invalid, to: f.wine)
+                try check(stats.backupWindow(base: f.base, since: since, now: now) == nil,
+                          "invalid or superseded pause was accepted")
+            }
+            try FileManager.default.removeItem(at: f.wine)
+            try check(stats.backupWindow(base: f.base, since: since, now: now) == nil, "missing log accepted")
         }
         try test("report failures inside last ten seconds only") { f in
             var laser = "", markers = ""

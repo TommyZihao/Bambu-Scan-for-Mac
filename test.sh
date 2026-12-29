@@ -6,4 +6,10 @@ swiftc -swift-version 5 -O -warnings-as-errors src/Metrics.swift tests/MetricsTe
 build/test-metrics
 swiftc -swift-version 5 -O -warnings-as-errors src/{Device,Metrics,Runtime,Install}.swift tests/RuntimeTests.swift -o build/test-runtime
 build/test-runtime
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor}.swift tests/ScanMonitorTests.swift -o build/test-monitor
+build/test-monitor
+swiftc -swift-version 5 -O -warnings-as-errors src/LiveMetrics.swift tests/LiveMetricsTests.swift -o build/test-live
+build/test-live
+swiftc -swift-version 5 -O -warnings-as-errors src/ProjectBackup.swift tests/ProjectBackupTests.swift -o build/test-backup
+build/test-backup
 ./bridge/bench.sh

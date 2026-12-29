@@ -21,9 +21,9 @@ private let repo = URL(string:"https://github.com/TommyZihao/Bambu-Scan-for-Mac"
 private struct Panel<Content:View>: View {
     @ViewBuilder let content: Content
     var body: some View {
-        VStack(alignment:.leading,spacing:15){content}
+        VStack(alignment:.leading,spacing:12){content}
             .frame(maxWidth:.infinity,alignment:.leading)
-            .padding(20)
+            .padding(16)
             .background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:18))
             .overlay(RoundedRectangle(cornerRadius:18).stroke(.white.opacity(0.09)))
     }
@@ -31,13 +31,18 @@ private struct Panel<Content:View>: View {
 
 struct Dashboard: View {
     @StateObject private var model = ScanModel()
-    @AppStorage("launchProfile") private var choice = Profile.tuned.rawValue
-    private var profile: Profile {Profile(rawValue:choice) ?? .safe}
-    private let update = Timer.publish(every:6,on:.main,in:.common).autoconnect()
+    @AppStorage("launchProfile") private var choice = -1
+    @AppStorage("autoOpen") private var autoOpen = false
+    @AppStorage("autoBackup") private var autoBackup = false
+    private var profile: Profile { Profile(rawValue:choice) ?? .recommended(memory: Runtime.ram) }
+    private var linkLabel: String {
+        model.link == .online && !model.device.hasPrefix("S1") ? "日志曾显示在线" : model.link.rawValue
+    }
+    private let update = Timer.publish(every:3,on:.main,in:.common).autoconnect()
     var body: some View {
-        VStack(alignment:.leading,spacing:16) {
+        VStack(alignment:.leading,spacing:12) {
             HStack(spacing:12) {
-                Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:64,height:64)
+                Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:54,height:54)
                 VStack(alignment:.leading,spacing:5) {
                     Text("S1 扫描助手").font(.system(size:25,weight:.bold))
                     Text("社区兼容版  ·  \(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB").foregroundStyle(.secondary)
@@ -50,8 +55,8 @@ struct Dashboard: View {
                 Label(model.device,systemImage:"cable.connector")
                     .foregroundStyle(model.device.hasPrefix("S1") ? mint : .secondary)
                 Divider().frame(height:15)
-                Label(model.running ? model.link.rawValue : "Bambu Scan 未启动",systemImage:"waveform.path.ecg")
-                    .foregroundStyle(model.link == .online && model.running ? mint : .white.opacity(0.78))
+                Label(model.running ? linkLabel : "Bambu Scan 未启动",systemImage:"waveform.path.ecg")
+                    .foregroundStyle(model.link == .online && model.running && model.device.hasPrefix("S1") ? mint : .white.opacity(0.78))
                 Spacer()
                 Label(model.rosetta ? "Rosetta 2" : "检查 Rosetta",systemImage:model.rosetta ? "checkmark.circle" : "exclamationmark.circle")
                     .foregroundStyle(.secondary)
@@ -72,7 +77,12 @@ struct Dashboard: View {
                     HStack{ProgressView().controlSize(.small);Text(model.message).font(.callout)}
                 }
             }
-            Panel {results}
+            Panel {
+                resources
+                Divider()
+                results
+            }
+            Panel { backups }
             HStack(spacing:20) {
                 Button {model.folder(Runtime.projects)} label: {Label("项目文件夹",systemImage:"folder")}
                 Button {model.folder(Runtime.exports)} label: {Label("导出文件夹",systemImage:"square.and.arrow.up")}
@@ -83,7 +93,8 @@ struct Dashboard: View {
         .frame(width:680).padding(.horizontal,26).padding(.top,30).padding(.bottom,22)
         .background(LinearGradient(colors:[Color(red:0.065,green:0.16,blue:0.18),ink,Color(red:0.07,green:0.09,blue:0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
         .preferredColorScheme(.dark).tint(mint)
-        .onAppear {model.refresh()}
+        .onAppear { model.start(profile: profile, automatically: autoOpen) }
+        .onChange(of: autoBackup) { _, _ in model.resetBackupTrigger() }
         .onReceive(update) {_ in model.refresh(full:false)}
         .alert("请检查运行环境",isPresented:Binding(get:{model.problem != nil},set:{if !$0 {model.problem=nil}})) {
             Button("好") {model.problem=nil}
@@ -110,14 +121,22 @@ struct Dashboard: View {
         HStack {
             Text("启动配置").font(.headline)
             Spacer()
-            Text("macport 0.1.2").font(.callout).foregroundStyle(.secondary)
+            Toggle("打开助手时启动 Bambu Scan", isOn: $autoOpen)
+                .toggleStyle(.switch).controlSize(.small).font(.callout)
+                .help("启动助手时按住 Option 可临时跳过。已在运行时不会重启。")
         }
         Picker("启动配置",selection:$choice) {
+            Text("自动").tag(-1)
             ForEach(Profile.allCases) { option in Text(option.label).tag(option.rawValue) }
         }.labelsHidden().pickerStyle(.segmented).controlSize(.large).disabled(model.busy)
-        Text(profile.summary).foregroundStyle(.secondary)
+        Text((choice == -1 ? "自动选择「\(profile.label)」 · " : "") + profile.summary)
+            .foregroundStyle(.secondary).font(.callout).lineLimit(2)
         HStack {
-            Text(model.running ? "已在运行。保存并退出后，新配置才会生效。" : "首次启动需等待 Metal 编译完成。")
+            VStack(alignment:.leading,spacing:4) {
+                Text(Device.advice(status:model.device,link:model.link))
+                Text(model.running ? "切换配置后，请保存并重启 Bambu Scan。" : "首次启动需等待 Metal 编译完成。")
+                    .foregroundStyle(.secondary)
+            }
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
             Button {model.launch(profile)} label: {
@@ -126,6 +145,47 @@ struct Dashboard: View {
             }.controlSize(.large).buttonStyle(.borderedProminent).disabled(model.running || model.busy)
         }
     }
+    @ViewBuilder private var resources: some View {
+        HStack(spacing:10) {
+            stat("扫描软件 CPU", percent(model.live.cpuPercent))
+            stat("常驻内存合计", model.live.residentBytes.map {
+                String(format:"%.2f GiB",Double($0) / 1_073_741_824)
+            } ?? "—")
+            stat("整机 GPU", percent(model.live.systemGPUPercent))
+            stat("每百帧匹配失败", model.stats?.failureRatio.map { String(format:"%.1f 次", $0 * 100) } ?? "—")
+        }
+        Text("CPU 每核计 100%，内存可能重复计入共享页。匹配失败按最近扫描的激光帧数折算。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func percent(_ value: Double?) -> String {
+        value.map { String(format: "%.0f%%", $0) } ?? "—"
+    }
+
+    @ViewBuilder private var backups: some View {
+        HStack {
+            Text("本机备份").font(.headline)
+            Toggle("暂停后自动备份",isOn:$autoBackup).toggleStyle(.switch)
+                .controlSize(.small).font(.callout)
+            Spacer()
+            Button("备份最近项目") { model.backup() }
+                .disabled(model.busy || model.backingUp || !model.installed)
+                .help("按最近写入的非空 EPJ 选择项目。请先暂停，等写入结束。")
+            Button("从备份恢复…") { model.makeWorkingCopy() }
+                .disabled(model.busy || model.backingUp || !model.installed)
+                .help("在 D 盘创建新的工作副本。不会覆盖当前项目或原始备份。")
+            Button("查看备份") { model.folder(model.backupFolder) }.disabled(!model.hasBackups)
+        }
+        if !model.backupText.isEmpty {
+            Text(model.backupText).font(.callout)
+                .foregroundStyle(model.backupFailed ? .orange : mint).lineLimit(2)
+                .help(model.backupText)
+        }
+        Text(autoBackup ? "保持助手运行。自动备份上限 20 GB，暂停副本可能无法建网，请仍在 Bambu Scan 中完成并保存。" :
+             "请先完成并保存扫描。暂停副本可能无法建网，直接改写可能丢失数据，请用「从备份恢复」。")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+    }
+
     @ViewBuilder private var results: some View {
         HStack {
             Text("最近一次激光扫描").font(.headline)
