@@ -47,6 +47,7 @@ enum Diagnostics {
     enum ConnectionError: String {
         case wired = "2E01-0001-0005-0010"
         case handshake = "4295032886"
+        case hotspot = "2E01-0001-0003-001C"
     }
     struct Hints {
         var error: ConnectionError?
@@ -202,7 +203,9 @@ enum Diagnostics {
         let wireless = !wired && link == .online
         let failure = failed && link != .online && link != .idle
         let tip: String
-        if failure && wired && error == .handshake {
+        if failure && error == .hotspot {
+            tip = "软件连接热点时曾报错。请从 Mac 的 Wi-Fi 菜单加入 S1 热点，再等软件显示在线。期间可能无法上网。"
+        } else if failure && wired && error == .handshake {
             tip = "软件找到设备，握手曾失败。请保持直连，等待自动重试。"
         } else if failure && wired { tip = "近期出现连接错误，可等待软件重试，核对供电和线缆。" }
         else if failure { tip = "连接曾失败。若用热点，请核对定位与本地网络权限，Wi-Fi 上网可能中断。" }
@@ -254,7 +257,7 @@ enum Diagnostics {
               let end = bytes.lastIndex(of: 10) else { return hints }
         let start = offset == 0 ? 0 : (bytes.firstIndex(of: 10) ?? end) + 1
         guard start < end else { return hints }
-        let markers = ["2E01-0001-0005-0010", "4295294992", "4295032886", "[DeviceHomeSync] toolbar device status changed:",
+        let markers = ["2E01-0001-0005-0010", "4295294992", "4295032886", "4295163932", "[DeviceHomeSync] toolbar device status changed:",
                        "[WirelessDiscovery] "].map { Data($0.utf8) }
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
@@ -295,6 +298,8 @@ enum Diagnostics {
                         else if scan == .scanning || scan == .noScanner { hints.discovery = .noScanner }
                     }
                 }
+            } else if matches(text, #"\[WirelessConnectFlowController\.cpp:HandleConnectFailure:[0-9]+\] \[WirelessConnect\] attempt finished, [^\r\n]*, error_code: 4295163932\r?\z"#) {
+                hints.error = .hotspot
             } else if matches(text, #"\bGetLastError\b[ ():=\t]+4295294992\b"#) ||
                 matches(text, #"(?i)(connect|error|failed).*\b2E01-0001-0005-0010\b"#) {
                 hints.error = .wired

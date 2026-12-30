@@ -19,6 +19,7 @@ import Foundation
         }
         let header = "[\(stamp)] [info] [36] [KernelDevice.cpp:"
         let online = header + "OnDeivceStatus:3067] Device online, online type is 1\r\n"
+        let wireless = header + "OnDeivceStatus:3067] Device online, online type is 9, and the test follows.\r\n"
         let offline = header + "OnDeivceStatus:3070] Device offline.\r\n"
         let end = String(repeating: "=", count: 72) + "\r\n"
         let details = "   ██╗ ██╗\n>>> connected=true\n>>> device_model=test\n>>> blocked=false\n>>> license_valid=true\n>>> firmware_version=test\n>>> firmware_valid=true\n"
@@ -29,6 +30,33 @@ import Foundation
         let success = LinkEvidence(firmware: true, license: true, blocked: false, connected: true, discovered: true)
         precondition(read(online) == LinkEvidence(discovered: true))
         precondition(read(online + ok) == success)
+        var wifi = success
+        wifi.wirelessHandshake = true
+        precondition(read(wireless) == LinkEvidence(discovered: true))
+        precondition(read(wireless + ok) == wifi)
+        precondition(read(online.replacingOccurrences(of: "is 1", with: "is 9") + ok) == wifi)
+        precondition(read(online + fail + wireless + ok).wirelessHandshake)
+        let progress = header + "OnDeivceStatus:2952] status: 1\r\n" +
+                       header + "OnDeivceStatus:3133] business connected\r\n"
+        precondition(read(wireless + progress + wireless + progress + ok + progress) == wifi)
+        for intervening in [fail, offline, online, ok, header + "OnDeivceStatus:3071] Device online, unknown type.\r\n",
+                            header + "LogDeviceOnline:105]\n>>> connected=true\n"] {
+            precondition(!read(wireless + intervening + ok).wirelessHandshake)
+            precondition(!read(wireless + ok + intervening).wirelessHandshake)
+        }
+        precondition(!read(wireless + ok + wireless).wirelessHandshake)
+        precondition(!read(wireless + ok + String(offline.dropLast())).wirelessHandshake)
+        for token in ["1", "0", "90", "19", "09", "9x", "9.0", "9 test", "unknown", ""] {
+            let other = wireless.replacingOccurrences(of: "is 9,", with: "is \(token),")
+            precondition(!read(wireless + other + ok).wirelessHandshake)
+        }
+        for wrong in [wireless.replacingOccurrences(of: "KernelDevice.cpp", with: "Other.cpp"),
+                      wireless.replacingOccurrences(of: "OnDeivceStatus", with: "OtherStatus"),
+                      wireless.replacingOccurrences(of: "] Device online", with: "] test Device online"),
+                      wireless.replacingOccurrences(of: stamp, with: "2025-01-11 12:00:00.014"),
+                      String(wireless.dropLast())] {
+            precondition(!read(wrong + ok).wirelessHandshake)
+        }
         precondition(read(online + fail) == LinkEvidence(failedAttempts: 1, connected: false, discovered: true))
         var retried = success
         retried.failedAttempts = 2
@@ -60,13 +88,15 @@ import Foundation
             String(offline.dropLast()), String(offline.dropLast(5)), header + "LogDev",
             ok.replacingOccurrences(of: "[info]", with: "[error]")
         ] {
-            let state = read(ok + invalid)
+            let state = read(wireless + ok + invalid)
             precondition(state.connected != true && state.firmware == nil && state.license == nil && state.blocked == nil)
+            precondition(!state.wirelessHandshake && !read(wireless + invalid).wirelessHandshake)
         }
         let padding = String(repeating: "x", count: 4 << 20) + "\n"
         precondition(read(ok + padding) == empty)
         precondition(read(padding + ok) == success)
         let telemetry = String(repeating: header + "LogDeviceBattery:1000] unchanged\r\n", count: 16_384)
+        precondition(read(wireless + telemetry + ok + telemetry) == wifi)
         precondition(read(online + fail + telemetry + ok + telemetry) ==
                      LinkEvidence(firmware: true, license: true, blocked: false,
                                   failedAttempts: 1, connected: true, discovered: true))

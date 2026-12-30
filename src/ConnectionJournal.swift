@@ -21,7 +21,9 @@ struct ConnectionSnapshot: Equatable {
             facts.firmware = nil
             facts.license = nil
             facts.blocked = nil
+            facts.wirelessHandshake = false
         }
+        if usb != .missing { facts.wirelessHandshake = false }
         self.evidence = facts
     }
 
@@ -36,6 +38,7 @@ struct ConnectionSnapshot: Equatable {
     }
     var handshake: String {
         if link == .idle { return "未启动" }
+        if evidence.wirelessHandshake { return "无线握手已确认" }
         if link == .online { return usb == .attached ? "软件显示在线" : "软件显示在线，连接方式待核对" }
         if link == .offline { return "软件显示离线" + (error.map { " · 曾报错 " + $0.rawValue } ?? "") }
         if let error { return "曾报错 " + error.rawValue }

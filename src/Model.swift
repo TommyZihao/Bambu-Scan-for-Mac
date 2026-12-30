@@ -122,7 +122,9 @@ final class ScanModel: ObservableObject {
             let now = Date()
             let observation = links.observation(base: Runtime.base, since: launch, usbID: device.attachment, now: now, force: force)
             let link = observation.state
-            let evidence = details ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
+            // Keep the header consistent across tabs when the toolbar is online without USB.
+            let needEvidence = details || (link == .online && device.attachment == nil)
+            let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
             let hints = details ? Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now) : Diagnostics.Hints()
             let storage = StorageStatus(bytes: Runtime.free)
             let stats = monitor.recent(base: Runtime.base, force: force)
@@ -171,7 +173,7 @@ final class ScanModel: ObservableObject {
                     usbID: device.attachment, online: link == .online)
                 self.retrySeconds = self.grace.remaining(now: sampled)
                 if self.waitingForHandshake { self.link = .waiting }
-                if details {
+                if needEvidence {
                     let snapshot = ConnectionSnapshot(device: current.description, link: self.link, evidence: evidence, hints: hints)
                     self.connection = snapshot
                     if self.journal.recording { self.journal.observe(snapshot) }

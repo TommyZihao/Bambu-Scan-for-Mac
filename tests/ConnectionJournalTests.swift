@@ -12,6 +12,17 @@ enum Test {
         let offline = snapshot(.offline), online = snapshot(.online)
         let noUSB = snapshot(.online, "未检测到有线 S1")
         precondition(noUSB.handshake.contains("待核对") && noUSB.usb == .missing)
+        var wifi = facts
+        wifi.wirelessHandshake = true
+        func checked(_ state: LinkState, _ name: String = "未检测到有线 S1") -> ConnectionSnapshot {
+            ConnectionSnapshot(device:name, link:state, evidence:wifi, hints:hints)
+        }
+        precondition(checked(.online).handshake == "无线握手已确认")
+        precondition(!checked(.offline).evidence.wirelessHandshake)
+        precondition(!checked(.online, "S1 已接入 USB").evidence.wirelessHandshake)
+        precondition(!checked(.online, "USB 状态未知").evidence.wirelessHandshake)
+        wifi.connected = false
+        precondition(!checked(.online).evidence.wirelessHandshake)
         precondition(offline.evidence.firmware == nil && offline.error == .wired)
         let lateDisconnect = ConnectionSnapshot(device:"S1", link:.offline, evidence:facts, hints:.init())
         precondition(offline.handshake.contains("离线") && lateDisconnect.handshake == "软件显示离线")

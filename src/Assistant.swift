@@ -40,11 +40,18 @@ struct Dashboard: View {
     @State private var confirmRepair = false
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
-        model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
+        if model.link == .online, model.connection?.evidence.wirelessHandshake == true { return "无线握手已确认" }
+        return model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
     }
     private var linkAdvice: String {
         if model.connection?.needsAttention == true {
             return "本次设备检查有异常，请先在 Bambu Scan 核对设备提示。"
+        }
+        if model.link == .online, model.connection?.evidence.wirelessHandshake == true {
+            return "S1 已通过无线连接握手。结束扫描并保存项目后，请在 Mac 的 Wi-Fi 菜单切回原来的网络。"
+        }
+        if model.link != .online, model.connection?.error == .hotspot {
+            return "热点连接曾报错。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单选中自己的 S1 热点，再等待设备上线。"
         }
         if model.wiredID != nil && model.running {
             if model.waitingForHandshake {
@@ -268,7 +275,7 @@ struct Dashboard: View {
     @ViewBuilder private var connectionPage: some View {
         Panel {
             HStack {
-                Label("设备连接", systemImage:"cable.connector").font(.headline)
+                Label("设备连接", systemImage:model.connection?.evidence.wirelessHandshake == true ? "wifi" : "cable.connector").font(.headline)
                 Spacer()
                 Text(model.link.rawValue).fontWeight(.medium)
                     .foregroundStyle(model.link == .online ? mint : .secondary)
@@ -325,7 +332,7 @@ struct Dashboard: View {
         }
         Panel {
             Label("S1 热点测试准备",systemImage:"wifi").font(.headline)
-            Text("保存项目后，在设备空闲时断开 USB，再从 Bambu Scan 选择无线连接。加入热点可能暂时无法上网，测试结束后可在菜单栏重新选择原来的网络。助手不会切换网络。")
+            Text("保存项目后，在设备空闲时拔掉 USB。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单加入 S1 热点，等待软件显示在线。期间可能无法上网，结束后请手动切回原网络。助手不会切换网络。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
@@ -484,7 +491,7 @@ struct Dashboard: View {
         }
         Panel {
             Label("无线连接",systemImage:"wifi").font(.headline)
-            Text("先保存项目，在 Bambu Scan 中选择无线连接。请按系统提示允许定位与本地网络访问。连接 S1 热点时，Mac 可能无法继续通过 Wi-Fi 上网。")
+            Text("先保存项目，核对 macport 的定位和本地网络权限。若软件内连接失败，可从 Mac 的 Wi-Fi 菜单加入 S1 热点，再等软件上线。期间可能无法上网，结束后请手动切回原网络。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             Text("体检只反映检查时的状态，切换连接后请点“重新检查”。").font(.caption)
             Divider()

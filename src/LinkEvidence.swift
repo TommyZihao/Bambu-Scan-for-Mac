@@ -9,6 +9,7 @@ struct LinkEvidence: Equatable, Sendable {
     var failedAttempts: Int = 0
     var connected: Bool?
     var discovered: Bool = false
+    var wirelessHandshake: Bool = false
 
     static func read(base: URL, since: Date?, now: Date = Date()) -> LinkEvidence {
         guard let since, since <= now else { return Self() }
@@ -51,6 +52,7 @@ struct LinkEvidence: Equatable, Sendable {
     private static func parse(_ bytes: Data, since: Date, now: Date) -> Self {
         var result = Self(), cursor = bytes.startIndex
         var latest = since
+        var pendingWireless = false
         while let mark = bytes.range(of: source, in: cursor..<bytes.endIndex) {
             cursor = mark.upperBound
             let rest = bytes[cursor...].prefix(1024)
@@ -66,11 +68,18 @@ struct LinkEvidence: Equatable, Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if end == rest.endIndex && (row.hasPrefix("OnDeivceStatus") || "OnDeivceStatus".hasPrefix(row)
                 || row.hasPrefix("LogDevice") || "LogDevice".hasPrefix(row)) {
+                pendingWireless = false
                 result = Self()
                 continue
             }
             let block = row.hasPrefix("LogDeviceOnline")
-            guard block || row.contains("Device offline.") || row.contains("Device online, online type is") else { continue }
+            // OnDeivceStatus also logs intermediate progress ("business connected")
+            // between discovery and the report. Only a device transition resets it.
+            guard block || row.contains("Device online") || row.contains("Device offline") else { continue }
+            // Only the next handshake report can consume this discovery.
+            // A new status, malformed event or failed report starts over.
+            let wireless = pendingWireless
+            pendingWireless = false
             let header = String(decoding: bytes[start..<mark.lowerBound], as: UTF8.self)
             guard end < rest.endIndex, start == bytes.startIndex || bytes[start - 1] == 10,
                   header.range(of: #"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\] \[(info|warning|error)\] \[[0-9]+\] \z"#, options: .regularExpression) != nil,
@@ -80,6 +89,10 @@ struct LinkEvidence: Equatable, Sendable {
             let retries = result.connected == true ? 0 : result.failedAttempts
             if !block {
                 if row.range(of: #"^OnDeivceStatus:[0-9]+\] Device online, online type is .+"#, options: .regularExpression) != nil {
+                    pendingWireless = row.range(
+                        of: #"^OnDeivceStatus:[0-9]+\] Device online, online type is 9(?:, and the [^\r\n]+)?\z"#,
+                        options: .regularExpression
+                    ) != nil
                     result = Self(failedAttempts: retries, discovered: true)
                 } else if row.range(of: #"^OnDeivceStatus:[0-9]+\] Device offline\.\z"#, options: .regularExpression) != nil {
                     result = Self(failedAttempts: retries, connected: false)
@@ -95,7 +108,7 @@ struct LinkEvidence: Equatable, Sendable {
             if success {
                 result = Self(firmware: values["firmware_valid"], license: values["license_valid"],
                               blocked: values["blocked"], failedAttempts: retries,
-                              connected: true, discovered: true)
+                              connected: true, discovered: true, wirelessHandshake: wireless)
             } else {
                 // An unsuccessful connection often reports default false values for these checks.
                 result = Self(failedAttempts: retries + 1, connected: false, discovered: result.discovered)
