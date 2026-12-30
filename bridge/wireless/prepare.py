@@ -20,6 +20,25 @@ def stage(upstream, output):
     text = src.read_text()
     for anchor, replacement in [
         ('#include "bs_wlan.h"', '#include "bs_wlan.h"\n#include "association.h"'),
+        ('    NSError *err = nil;\n    NSSet<CWNetwork *> *nets = [iface scanForNetworksWithName:targetSsid\n',
+         '''    BOOL full = req_len == sizeof(BsWlanScanReq) && ((const BsWlanScanReq *)req)->ssid_len == 0 &&
+                ((const BsWlanScanReq *)req)->reserved == 0;
+    uint64_t began = s1_scan_now();
+    if (full && s1_reuse_full_scan(iface, g_scan_cache[iface.interfaceName ?: bs_guid_hex(resolved)], began)) {
+        return bs_return_op(BS_OK, BS_WIN32_SUCCESS, 0, out_status, out_resp, out_resp_len);
+    }
+    s1_last_full_list = nil;
+    NSError *err = nil;
+    NSSet<CWNetwork *> *nets = [iface scanForNetworksWithName:targetSsid
+'''),
+        ('    if (!nets) {\n        /* Fallback to cached results',
+         '    BOOL fresh = full && nets.count > 0 && !err;\n    if (!nets) {\n        /* Fallback to cached results'),
+        ('    g_scan_cache[key] = sorted ?: @[];',
+         '''    g_scan_cache[key] = sorted ?: @[];
+    if (fresh) {
+        s1_last_full_list = sorted;
+        s1_last_full_time = began;
+    }'''),
         ('NSArray<CWNetwork *> *nets = g_scan_cache[key];',
          'NSArray<CWNetwork *> *nets = s1_candidates(iface, g_scan_cache[key]);'),
         ('NSString *password = nil;', 'NSString *password = nil;\n    NSDictionary *requestedProfile = nil;'),

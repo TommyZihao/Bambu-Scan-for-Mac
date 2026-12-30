@@ -63,6 +63,14 @@ static void list(BOOL expectConnected) {
     bs_wlan_free(reply);
 }
 
+static void scan(BsWlanScanReq *req) {
+    uint32_t status, len;
+    void *reply = NULL;
+    assert(bs_wlan_handle_request(BS_CMD_WLAN_SCAN, req, sizeof(*req), &status, &reply, &len) == 0);
+    assert(status == BS_OK && len == sizeof(BsWlanOpResp));
+    bs_wlan_free(reply);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 2);
@@ -132,8 +140,37 @@ int main(int argc, char **argv) {
         assert(bs_wlan_handle_request(BS_CMD_WLAN_SCAN, guid, 16, &status, &reply, &len) == 0);
         assert(status == BS_OK && iface.scans == 10);
         bs_wlan_free(reply);
+        BsWlanScanReq poll = {0};
+        scan(&poll);
+        NSArray *last = s1_last_full_list;
+        uint64_t time = s1_last_full_time;
+        assert(last && iface.scans == 11);
+        assert(s1_reuse_full_scan((CWInterface *)fakeInterface, last, time + 3000000000ull));
+        assert(!s1_reuse_full_scan((CWInterface *)fakeInterface, last, time + 5500000000ull));
+        assert(!s1_reuse_full_scan((CWInterface *)fakeInterface, last, time - 1));
+        assert(!s1_reuse_full_scan((CWInterface *)fakeInterface, @[(CWNetwork *)(id)elsewhere], time));
+        scan(&poll);
+        assert(iface.scans == 11 && time == s1_last_full_time);
+        iface.bssid = elsewhere.bssid;
+        scan(&poll);
+        assert(iface.scans == 12);
+        iface.bssid = ap.bssid;
+        poll.ssid_len = 1;
+        poll.ssid[0] = 'X';
+        scan(&poll);
+        assert(iface.scans == 13 && s1_last_full_list == nil);
+        poll.ssid_len = 0;
+        scan(&poll);
+        assert(iface.scans == 14);
+        iface.ssid = nil;
+        scan(&poll);
+        assert(iface.scans == 15);
+        iface.ssid = elsewhere.ssid;
+        scan(&poll);
+        assert(iface.scans == 16);
+        puts("PASS full-scan coalescing, manual targeted scan, expired cache, changed AP, redaction and non-S1 fallback");
         assert(!s1_hotspot_name(@"BAMBU_") && !s1_hotspot_name(@"BAMBU_TEST00000X1") &&
                !s1_hotspot_name(@"bambu_TEST000001") && !s1_hotspot_name(@"BAMBU_TEST00000-"));
-        puts("PASS CoreWLAN lab: 25 repeated secure requests + implicit lists, 0 scans / joins. Explicit scan and fallbacks verified.");
+        puts("PASS CoreWLAN lab: 25 repeated secure requests + implicit lists, 0 scans / joins. First scan and fallbacks verified.");
     }
 }

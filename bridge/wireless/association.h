@@ -51,3 +51,30 @@ static NSArray<CWNetwork *> *s1_candidates(CWInterface *iface, NSArray<CWNetwork
     }
     return previous;
 }
+
+// Discovery polls and a manual "refresh" use the same undirected request.
+// Reuse only a real, recent full scan containing the currently associated AP.
+// Keep no independent list of network names, BSSIDs or profile information.
+// All mutable access is serialized by macport's g_wlan_queue.
+#include <time.h>
+static uint64_t s1_scan_now(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+static __weak NSArray<CWNetwork *> *s1_last_full_list;
+static uint64_t s1_last_full_time;
+
+static BOOL s1_reuse_full_scan(CWInterface *iface, NSArray<CWNetwork *> *list, uint64_t now) {
+    if (!list || list != s1_last_full_list || now < s1_last_full_time ||
+        now - s1_last_full_time >= 5500000000ull) return NO;
+    NSString *target = iface.ssid;
+    if (!s1_associated(iface, target, nil)) return NO;
+    NSString *bssid = iface.bssid;
+    if (!bssid.length) return NO;
+    for (CWNetwork *net in list) {
+        if (!net.ibss && [bssid isEqualToString:net.bssid] && [target isEqualToString:net.ssid] &&
+            [net.ssidData isEqualToData:iface.ssidData] && [net supportsSecurity:iface.security]) {
+            return [target isEqualToString:iface.ssid] && [bssid isEqualToString:iface.bssid];
+        }
+    }
+    return NO;
+}
