@@ -102,6 +102,81 @@ import Foundation
         } catch is HelperFailure {}
         precondition(!fm.fileExists(atPath:scratch.appendingPathComponent("forbidden").path))
         print("PASS CSV privacy and rejection of unexpected runtime")
+        try testCopyLayout(in: scratch)
+    }
+
+    static func testCopyLayout(in scratch: URL) throws {
+        let fm = FileManager.default
+        let helper = scratch.appendingPathComponent("helper")
+        let version = helper.appendingPathComponent("macport-test")
+        let wine = version.appendingPathComponent("wine")
+        let source = scratch.appendingPathComponent("source")
+        let bin = wine.appendingPathComponent("bin/wine")
+        let lib = wine.appendingPathComponent(Runtime.bridgePath)
+        let original = source.appendingPathComponent("bin/wine")
+        func mode(_ url: URL, _ bits: Int) throws {
+            try fm.setAttributes([.posixPermissions: bits], ofItemAtPath: url.path)
+        }
+        func refuse() {
+            precondition(Runtime.copyState(wine, source: source) == .unsafe)
+            precondition(!Runtime.verifiedBridge(in: wine))
+            do {
+                try Runtime.prepareParent(for: wine)
+                fatalError("accepted a redirected or writable runtime")
+            } catch {}
+        }
+        try fm.createDirectory(at: source, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: helper, withDestinationURL: source)
+        refuse()
+        precondition(!fm.fileExists(atPath: source.appendingPathComponent("macport-test").path))
+        try fm.removeItem(at: helper)
+        precondition(Runtime.copyState(wine, source: source) == .missing)
+        try Runtime.prepareParent(for: wine)
+        try fm.createDirectory(at: wine, withIntermediateDirectories: false)
+        precondition(Runtime.copyState(wine, source: source) == .damaged)
+        for file in [bin, lib, original] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try Data("synthetic loader".utf8).write(to: original)
+        try fm.copyItem(at: original, to: bin)
+        try mode(bin, 0o755)
+        // An unrelated Wine link must not invalidate the two checked paths.
+        try fm.createSymbolicLink(at: wine.appendingPathComponent("unrelated"), withDestinationURL: source)
+        try fm.copyItem(at: Bundle.main.executableURL!, to: lib)
+        let fixtureHash = try Runtime.checksum(lib)
+        for permissions in [0o755, 0o700] {
+            for folder in [helper, version, wine] { try mode(folder, permissions) }
+            try Runtime.prepareParent(for: wine)
+            precondition(Runtime.copyLayout(wine) == .complete)
+            // Standalone tests have no packaged digest. A test bundle can pin
+            // its own executable as the signed synthetic bridge for reuse.
+            let state = Runtime.copyState(wine, source: source)
+            precondition(state == (Runtime.bridgeHash == fixtureHash ? .ready : .damaged))
+        }
+        try Data("other loader".utf8).write(to: original)
+        precondition(Runtime.copyState(wine, source: source) == .damaged)
+        try Data("synthetic loader".utf8).write(to: original)
+        if Runtime.bridgeHash == fixtureHash { print("PASS signed fixture reuse and loader mismatch") }
+        for folder in [helper, version, wine] {
+            try mode(folder, 0o775)
+            refuse()
+            try mode(folder, 0o755)
+        }
+        for component in [helper, version, wine, bin.deletingLastPathComponent(), bin,
+                          wine.appendingPathComponent("lib/wine"), lib.deletingLastPathComponent(), lib] {
+            let saved = scratch.appendingPathComponent("saved")
+            try fm.moveItem(at: component, to: saved)
+            try fm.createSymbolicLink(at: component, withDestinationURL: saved)
+            refuse() // identical bytes, different path type
+            try fm.removeItem(at: component)
+            try fm.moveItem(at: saved, to: component)
+        }
+        try fm.removeItem(at: lib)
+        try fm.createSymbolicLink(at: lib, withDestinationURL: scratch.appendingPathComponent("does-not-exist"))
+        refuse()
+        try fm.removeItem(at: lib)
+        precondition(Runtime.copyState(wine, source: source) == .damaged)
+        print("PASS existing runtime layout, permissions, nested links and dangling bridge")
     }
 
     static func testLinkPolling(base: URL, launch: Date, fresh: String, left: String, stale: String) throws {
@@ -193,6 +268,24 @@ import Foundation
         let racing = LinkMonitor { _ in try! write(Data(left.utf8), truncate: true) }
         precondition(racing.recent(base: base, since: launch) == .unknown)
         precondition(poll() == .offline)
+
+        // Read again after an append. Prefer a new disconnect to the old handshake.
+        for (update, expected) in [("battery update\n", LinkState.online), (left, .offline)] {
+            try write(Data(fresh.utf8), truncate: true)
+            var polls = 0
+            let growing = LinkMonitor { _ in
+                polls += 1
+                if polls == 1 { try! write(Data(update.utf8)) }
+            }
+            precondition(growing.recent(base: base, since: launch) == expected && polls == 2)
+        }
+        var unstableReads = 0
+        let unstable = LinkMonitor { _ in
+            unstableReads += 1
+            try! write(Data("battery update\n".utf8))
+        }
+        precondition(unstable.recent(base: base, since: launch) == .unknown && unstableReads == 2)
+        print("PASS bounded retry after a concurrent heartbeat or device disconnect")
 
         // Bounded revalidation even for a rewrite preserving the old boundary.
         try write(block, truncate: true)

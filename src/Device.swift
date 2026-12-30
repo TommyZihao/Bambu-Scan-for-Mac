@@ -4,11 +4,14 @@ import IOKit
 
 enum Device {
     // Passive enumeration only. Never claim a USB interface or send scanner commands.
-    static func status() -> String {
-        guard let devices = IOServiceMatching("IOUSBHostDevice") else { return "USB 状态未知" }
+    static func status() -> String { inspect().description }
+
+    /// Registry IDs expire when unplugged. Never store a serial number.
+    static func inspect() -> (description: String, attachment: UInt64?) {
+        guard let devices = IOServiceMatching("IOUSBHostDevice") else { return ("USB 状态未知", nil) }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, devices, &iterator) == KERN_SUCCESS
-            else { return "USB 状态未知" }
+            else { return ("USB 状态未知", nil) }
         defer { IOObjectRelease(iterator) }
         while true {
             let device = IOIteratorNext(iterator)
@@ -19,15 +22,18 @@ enum Device {
                     .takeRetainedValue() as? NSNumber)?.int64Value
             }
             guard number("idVendor") == 0x39ed, number("idProduct") == 4 else { continue }
-            guard let rate = number("UsbLinkSpeed"), rate > 0 else { return "S1 已接入 USB" }
-            return rate >= 1_000_000_000 ? "S1 · USB \(rate / 1_000_000_000) Gbps" : "S1 · USB \(rate / 1_000_000) Mbps"
+            var identifier: UInt64 = 0
+            let key = IORegistryEntryGetRegistryEntryID(device,&identifier) == KERN_SUCCESS ? identifier : nil
+            guard let rate = number("UsbLinkSpeed"), rate > 0 else { return ("S1 已接入 USB", key) }
+            let speed = rate >= 1_000_000_000 ? "S1 · USB \(rate / 1_000_000_000) Gbps" : "S1 · USB \(rate / 1_000_000) Mbps"
+            return (speed, key)
         }
-        return "未检测到有线 S1"
+        return ("未检测到有线 S1", nil)
     }
 
     static func advice(status: String, link: LinkState) -> String {
         if link == .online && !status.hasPrefix("S1") {
-            return "日志显示已握手，当前未检测到有线 S1，请在软件中核对。"
+            return "日志显示已握手，未检测到有线 S1，请核对无线连接。"
         }
         if status.hasPrefix("S1 · USB ") {
             let speed = status.dropFirst("S1 · USB ".count).split(separator: " ")
@@ -36,7 +42,7 @@ enum Device {
                 return "USB 速率偏低，请用原装线直连 USB 3 接口。"
             }
         } else if status != "S1 已接入 USB" {
-            return "可离线处理已有项目，扫描前请连接 S1。"
+            return "可离线处理项目。也可在 Bambu Scan 中选择无线连接。"
         }
         switch link {
         case .online: return "设备已握手，可以开始扫描。"
@@ -145,6 +151,10 @@ final class LinkMonitor: @unchecked Sendable {
     func recent(base: URL, since launch: Date?, force: Bool = false) -> LinkState {
         lock.lock()
         defer { lock.unlock() }
+        return snapshot(base: base, since: launch, force: force, canRetry: true)
+    }
+
+    private func snapshot(base: URL, since launch: Date?, force: Bool, canRetry: Bool) -> LinkState {
         let previous = force ? nil : empty
         empty = nil
         guard let launch else { return .idle }
@@ -212,8 +222,13 @@ final class LinkMonitor: @unchecked Sendable {
         guard file.path == file.resolvingSymlinksInPath().path,
               lstat(file.path, &current) == 0, current.st_mode & S_IFMT == S_IFREG,
               continuous(info, current) else { return .unknown }
-        // Do not publish a status from a file that changed during the read.
-        if let result { return info.st_size == current.st_size ? result : .unknown }
+        // Battery updates sometimes land mid-read. Read the latest snapshot once,
+        // including any newer disconnect, without trusting the previous result.
+        if let result {
+            if info.st_size == current.st_size { return result }
+            guard canRetry else { return .unknown }
+            return snapshot(base: base, since: launch, force: true, canRetry: false)
+        }
         if let tail {
             empty = Checkpoint(file: file, launch: launch, info: info, fingerprint: tail, skips: skips)
         }

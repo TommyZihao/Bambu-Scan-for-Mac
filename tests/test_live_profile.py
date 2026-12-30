@@ -96,6 +96,29 @@ class LiveTests(unittest.TestCase):
         self.assertNotIn("橙色标出", html)
         self.assertNotIn("设备同步", html)
 
+    def test_lock_union_clips_and_never_matches_another_process(self):
+        self.write_trace(sample(-80, 0, 1, pr.START),
+                         sample(6, 10*MS, 3, pr.LOCK),
+                         sample(7, 2*MS, 0, pr.STREAM),
+                         sample(8, 5*MS, 0, pr.DEVICE),
+                         sample(10, 1*MS, 4, pr.LOCK),
+                         sample(12, 20*MS, 1, pr.LOCK),
+                         sample(90, 80*MS, 0, pr.LOCK),
+                         sample(92, 0, 0, pr.END))
+        trace = self.trace.with_name("bridge-extra.s1trace")
+        trace.write_bytes(b"".join(pr.RECORD.pack(*row) for row in (
+            sample(-80, 0, 1, pr.START), sample(30, 40*MS, 1, pr.BATCH_WAIT),
+            sample(50, 0, 0, pr.END))))
+        trace.chmod(0o600)
+        data = pr.Timeline(window())
+        data.ingest([self.trace, trace])
+        self.assertEqual(data.lock_ns, 28*MS)
+        self.assertEqual(data.overlap_ns, 5*MS)
+        self.assertEqual(data.origin_ns["初始化"], 15*MS)
+        self.assertEqual(data.origin_ns["数据拷贝"], 9*MS)
+        self.assertIn("17.86%", pr.report(data))
+        self.assertEqual(sum(data.origin_ns.values()), data.total("lock_ge_1us_ns"))
+
     def test_cap_and_backwards_clock(self):
         for bad in [sample(-1, 0, 1, pr.LAUNCH), sample(2, MS, 1, pr.FULL)]:
             self.write_trace(sample(0, 0, 1, pr.START), bad)
@@ -295,7 +318,10 @@ class LiveTests(unittest.TestCase):
                 w.peak_points = 87
             return [w]
 
-        with patch.object(lp, "BASE", self.root), patch.object(lp, "busy", side_effect=lambda: clock[0] < 7), \
+        def processes():
+            return {42: "/Fixture/BambuScanLauncher"} if clock[0] < 7 else {}
+
+        with patch.object(lp, "BASE", self.root), patch.object(lp, "_scan_processes", side_effect=processes), \
                 patch.object(lp, "read_windows", side_effect=windows), \
                 patch.object(lp.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(lp.time, "sleep", side_effect=delay), contextlib.redirect_stdout(io.StringIO()):
@@ -310,6 +336,64 @@ class LiveTests(unittest.TestCase):
         self.assertIn("点数峰值 304", (final/"report.md").read_text())
         self.assertIn("最终报告", (final/"timeline.html").read_text())
         self.assertNotIn("暂停预览", (final/"timeline.html").read_text())
+
+    def test_watch_restart_within_exit_grace_uses_old_window_only(self):
+        (self.root/"wine").mkdir()
+        clock = [0]
+        reads = []
+
+        def delay(seconds):
+            clock[0] += seconds
+            self.assertLessEqual(clock[0], 4, "Watcher followed the next launch")
+
+        def processes():
+            if clock[0] < 2:
+                return {17: "/old/BambuScanLauncher"}
+            if clock[0] < 4:
+                return {}
+            return {28: "/new/BambuScanLauncher"}
+
+        def old_windows(base):
+            self.assertEqual(base, self.root)
+            self.assertLess(clock[0], 4, "Read new session logs after restart")
+            reads.append(clock[0])
+            return [window()]
+
+        with patch.object(lp, "BASE", self.root), patch.object(lp, "_scan_processes", side_effect=processes), \
+                patch.object(lp, "read_windows", side_effect=old_windows), \
+                patch.object(lp.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(lp.time, "sleep", side_effect=delay), contextlib.redirect_stdout(io.StringIO()):
+            lp.watch(self.root, LAUNCHED)
+        self.assertEqual(reads, [2])
+        self.assertEqual(len(list(self.root.glob("scan-*"))), 1)
+        self.assertTrue((self.root/"wine").is_dir())
+
+    def test_watch_pid_change_between_polls_even_if_helper_stays_alive(self):
+        (self.root/"wine").mkdir()
+        (self.root/"Logs").mkdir()
+        (self.root/"Logs/wine.log").write_bytes(PAUSE)
+        clock = [0]
+        launcher = "/Applications/Fixture.app/Contents/MacOS/BambuScanLauncher"
+
+        def processes(*args, **kwargs):
+            pid = 17 if clock[0] < 3 else 28
+            return (f"{os.geteuid()}   {pid}  {launcher}\n"
+                    f"{os.geteuid()}   88  /fixture/bambuscan-engine\n"
+                    f"{os.geteuid()+1} 17  {launcher}\n")
+
+        def delay(seconds):
+            clock[0] += seconds
+            self.assertLessEqual(clock[0], 3, "Watcher ignored the new launcher PID")
+
+        with patch.object(lp, "BASE", self.root), patch.object(lp.sp, "check_output", side_effect=processes), \
+                patch.object(lp, "read_windows", side_effect=[[window()]]) as read, \
+                patch.object(lp.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(lp.time, "sleep", side_effect=delay), contextlib.redirect_stdout(io.StringIO()):
+            lp.watch(self.root, LAUNCHED)
+        read.assert_called_once_with(self.root)
+        self.assertEqual(len(list(self.root.glob("preview-*"))), 1)
+        self.assertEqual(len(list(self.root.glob("scan-*"))), 1)
+        self.assertTrue((self.root/"wine").is_dir())
 
     def test_launcher_sets_environment_for_one_session(self):
         def prepare(folder):
@@ -330,9 +414,9 @@ class LiveTests(unittest.TestCase):
         self.assertNotIn("-n", command)
 
     def test_running_guard(self):
-        with patch.object(lp.sp, "check_output", return_value=f"{os.getuid()} C:\\BambuScan\\Bambu Scan.exe\n"):
+        with patch.object(lp.sp, "check_output", return_value=f"{os.getuid()} 123 C:\\BambuScan\\Bambu Scan.exe\n"):
             self.assertTrue(lp.busy())
-        with patch.object(lp.sp, "check_output", return_value=f"{os.getuid()} /Applications/S1ScanHelper\n"):
+        with patch.object(lp.sp, "check_output", return_value=f"{os.getuid()} 456 /Applications/S1ScanHelper\n"):
             self.assertFalse(lp.busy())
         with patch.object(lp, "busy", return_value=True), patch.object(lp, "prepare") as prepare, \
                 patch.object(lp.sys, "argv", ["live_profile", "--start"]):

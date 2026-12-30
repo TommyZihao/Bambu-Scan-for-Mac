@@ -12,6 +12,16 @@ swiftc -swift-version 5 -O -warnings-as-errors src/LiveMetrics.swift tests/LiveM
 build/test-live
 swiftc -swift-version 5 -O -warnings-as-errors src/ProjectBackup.swift tests/ProjectBackupTests.swift -o build/test-backup
 build/test-backup
+swiftc -swift-version 5 -O -warnings-as-errors src/{LiveMetrics,PerformanceHistory}.swift tests/PerformanceHistoryTests.swift -o build/test-performance
+build/test-performance
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanQuality}.swift tests/ScanQualityTests.swift -o build/test-quality
+build/test-quality
+swiftc -swift-version 5 -O -warnings-as-errors src/Metrics.swift tests/SpeckleTests.swift -o build/test-speckle
+build/test-speckle
+swiftc -swift-version 5 -O -warnings-as-errors src/{Device,Metrics,Runtime,Install,Diagnostics}.swift tests/DiagnosticsTests.swift -o build/test-diagnostics
+build/test-diagnostics
+swiftc -swift-version 5 -O -warnings-as-errors src/Reconnect.swift tests/ReconnectTests.swift -o build/test-reconnect
+build/test-reconnect
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh

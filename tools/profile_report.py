@@ -155,6 +155,38 @@ class Bucket:
             self.other_ipc_ns += ns
 
 
+LOCK_ORIGINS = ("未分类（旧计时版）", "初始化", "内核提交", "数据拷贝", "流同步",
+                "设备同步", "分配或释放", "显存查询", "内存填充", "事件操作", "其他入口")
+
+
+class Intervals:
+    """Merge by nondecreasing completion, including nested and overlapping waits."""
+    def __init__(self):
+        self.edges = array("Q")
+
+    def add(self, start, end):
+        if start >= end:
+            return
+        while self.edges and start <= self.edges[-1]:
+            self.edges.pop()
+            start = min(start, self.edges.pop())
+        self.edges.extend((start, end))
+
+    def duration(self):
+        return sum(self.edges[i+1] - self.edges[i] for i in range(0, len(self.edges), 2))
+
+    def intersection(self, other):
+        a, b = self.edges, other.edges
+        i = j = ns = 0
+        while i < len(a) and j < len(b):
+            ns += max(0, min(a[i+1], b[j+1]) - max(a[i], b[j]))
+            if a[i+1] <= b[j+1]:
+                i += 2
+            else:
+                j += 2
+        return ns
+
+
 class Timeline:
     """Bin by nearest *observed* timestamp, never invent a frame identity."""
     def __init__(self, window):
@@ -188,6 +220,8 @@ class Timeline:
         self.sources = 0
         self.covers_window = False
         self.calls = {kind: array("Q") for kind in (*WAITS, LOCK)}
+        self.lock_ns = self.overlap_ns = 0
+        self.origin_ns = Counter()
 
     def add(self, row):
         end, duration, units, kind, status = row
@@ -220,6 +254,8 @@ class Timeline:
         # A splash process can close before the main process starts scanning.
         # Never bridge gaps by combining the first and last stamps of different files.
         for path in paths:
+            # Only compare the mutex and RPCs inside the same process.
+            locks, sync = Intervals(), Intervals()
             begin = None
             last = None
             for row in records(path, allow_full=True):
@@ -230,6 +266,17 @@ class Timeline:
                     break
                 last = row
                 self.add(row)
+                end, duration, origin, kind, _ = row
+                if kind == LOCK or kind in WAITS:
+                    start, stop = max(self.edges[0], end-duration), min(end, self.edges[-1])
+                    if kind == LOCK and start < stop:
+                        locks.add(start, stop)
+                        index = origin if origin < len(LOCK_ORIGINS) else len(LOCK_ORIGINS)-1
+                        self.origin_ns[LOCK_ORIGINS[index]] += stop-start
+                    elif kind in WAITS:
+                        sync.add(start, stop)
+            self.lock_ns += locks.duration()
+            self.overlap_ns += locks.intersection(sync)
             if last is None or begin > self.edges[-1] or last[0] < self.edges[0]:
                 continue
             self.sources += 1
@@ -353,6 +400,13 @@ def report(data, with_trace=True):
                 lines.append(f"| {name} | {len(values):,} | {p95(values)/MS:.3f} | {max(values)/MS:.3f} |")
     lines += ["", "按激光帧时间就近关联，同一时间戳的多帧共享窗口。计算可能跨帧排队。"
               "同步往返包括调度和通信，不能据此计算 GPU 执行时间。多个线程的锁等待可重叠，请勿将各行相加。"]
+    if data.lock_ns:
+        lines += ["", f"同一进程内合并重叠的锁等待后共 {data.lock_ns/1e9:.3f} 秒。"
+                  f"其中 {data.overlap_ns/1e9:.3f} 秒与同步往返重叠，占 {100*data.overlap_ns/data.lock_ns:.2f}%。"
+                  "重叠无法证明因果，也不能直接当作可节省的时间。"]
+        if any(name != LOCK_ORIGINS[0] for name in data.origin_ns):
+            lines.append("按等待方的入口累计，包含线程之间的重叠。")
+            lines.extend(f"- {name}　{ns/MS:.3f} 毫秒" for name, ns in data.origin_ns.most_common())
     if total("nonzero_status"):
         lines.append(f"共 {total('nonzero_status')} 次非零返回，含事件尚未就绪等状态。")
     return "\n".join(lines)

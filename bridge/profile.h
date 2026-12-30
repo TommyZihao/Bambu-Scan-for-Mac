@@ -75,11 +75,26 @@ __attribute__((destructor)) static void s1_close(void) {
     if (s1_fd >= 0) { close(s1_fd); s1_fd = -1; }
 }
 
-static int s1_acquire(pthread_mutex_t *lock) {
+// LOCK.units is a stable, coarse call-site code. Existing v1 records use 0.
+// No symbol, pointer, thread ID, stream ID or argument is written to disk.
+static inline unsigned s1_origin(const char *site) {
+    if (!strcmp(site, "unix_init")) return 1;
+    if (!strcmp(site, "unix_launch_kernel")) return 2;
+    if (!strcmp(site, "unix_memcpy") || !strcmp(site, "unix_memcpy_2d")) return 3;
+    if (!strcmp(site, "unix_stream_sync")) return 4;
+    if (!strcmp(site, "unix_device_sync")) return 5;
+    if (!strcmp(site, "unix_alloc") || !strcmp(site, "unix_free")) return 6;
+    if (!strcmp(site, "unix_mem_info")) return 7;
+    if (!strcmp(site, "unix_memset")) return 8;
+    if (!strncmp(site, "unix_event_", 11)) return 9;
+    return 10;
+}
+
+static inline int s1_acquire(pthread_mutex_t *lock, const char *site) {
     if (lock != &g_lock) return pthread_mutex_lock(lock);
     uint64_t start = s1_now();
     int result = pthread_mutex_lock(lock);
-    if (!result && s1_now() - start >= 1000) s1_log(S1_LOCK, start, 0, 0);
+    if (!result && s1_now() - start >= 1000) s1_log(S1_LOCK, start, s1_origin(site), 0);
     return result;
 }
 
@@ -109,5 +124,5 @@ static inline void s1_rows(uint64_t start, const void *dst, const void *src,
 }
 
 /* Defined after the upstream includes, for this translation unit only. */
-#define pthread_mutex_lock s1_acquire
+#define pthread_mutex_lock(lock) s1_acquire((lock), __func__)
 #define bs_ipc_call s1_call

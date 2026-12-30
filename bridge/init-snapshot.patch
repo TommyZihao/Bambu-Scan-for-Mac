@@ -1,0 +1,64 @@
+--- a/cudart64_12_unix.c
++++ b/cudart64_12_unix.c
+@@ -8,6 +8,7 @@
+ #include <mach/mach_vm.h>
+ #include <pthread.h>
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -573,10 +574,29 @@
+ 
+ static void reset_arrays_locked(void);
+ 
++/* Experimental: only repeated successful UNIX_INIT reads can avoid g_lock.
++ * The original slow path already returns the same g_init_resp until reset.
++ * Cache exactly its written prefix, without any caller-owned string tail.
++ * Lock order for writers: g_lock -> g_init_view_lock. A reader drops the
++ * view lock before entering the slow path. Neither lock is held across IPC
++ * by a cache hit; ordinary bridge operations retain their original locking. */
++static pthread_mutex_t g_init_view_lock = PTHREAD_MUTEX_INITIALIZER;
++static CudartInitArgs g_init_view;
++static size_t g_init_view_bytes;
++
+ static int unix_init(void *args) {
+     CudartInitArgs *a = (CudartInitArgs *)args;
++    pthread_mutex_lock(&g_init_view_lock);
++    if (g_init_view_bytes) {
++        memcpy(a, &g_init_view, g_init_view_bytes);
++        pthread_mutex_unlock(&g_init_view_lock);
++        return 0;
++    }
++    pthread_mutex_unlock(&g_init_view_lock);
++
+     pthread_mutex_lock(&g_lock);
+     int err = ensure_engine_ready_locked();
++    pthread_mutex_lock(&g_init_view_lock);
+     if (err == BS_CUDA_SUCCESS) {
+         a->total_global_mem = g_init_resp.total_unified_mem_bytes;
+         a->free_global_mem = g_init_resp.free_unified_mem_bytes;
+@@ -588,6 +608,12 @@
+         snprintf(a->device_name, sizeof(a->device_name), "%s", g_init_resp.device_name);
+     }
+     a->cuda_err = err;
++    if (err == BS_CUDA_SUCCESS) {
++        size_t bytes = offsetof(CudartInitArgs, device_name) + strnlen(a->device_name, sizeof(a->device_name) - 1) + 1;
++        memcpy(&g_init_view, a, bytes);
++        g_init_view_bytes = bytes;
++    }
++    pthread_mutex_unlock(&g_init_view_lock);
+     pthread_mutex_unlock(&g_lock);
+     return 0;
+ }
+@@ -617,6 +643,10 @@
+ }
+ 
+ static void reset_client_state_locked(int reset_modules) {
++    /* Gate new reads before the first reset flush, for both reset modes. */
++    pthread_mutex_lock(&g_init_view_lock);
++    g_init_view_bytes = 0;
++    pthread_mutex_unlock(&g_init_view_lock);
+     flush_all_streams_locked(1);
+     reset_arrays_locked();
+     if (g_ipc.fd >= 0) {

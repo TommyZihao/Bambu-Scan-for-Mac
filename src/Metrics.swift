@@ -19,6 +19,8 @@ struct ScanStats: Sendable {
     private(set) var zeroMarkers = -1
     private(set) var observedFailures = -1
     private(set) var paused = false
+    private(set) var recentFPS: Double? = nil
+    private(set) var trackingWarning: String? = nil
 
     var coverageAdvice: String? {
         guard paused, !complete, frames > 0, matchedMarkers < frames else { return nil }
@@ -53,6 +55,17 @@ struct ScanStats: Sendable {
 
     /// Run on a background queue. No polling, process control, or writes here.
     static func recent(base: URL) -> ScanStats? {
+        recent(base: base, observe: nil)
+    }
+
+    /// Optional single-pass detail for the quality report. Only relative times
+    /// leave the parser. A failure message carries no verified frame identity.
+    enum Observation: Sendable {
+        case frame(offsetMS: Int, markers: Int?)
+        case failure(offsetMS: Int)
+    }
+
+    static func recent(base: URL, observe: ((Observation) -> Void)?) -> ScanStats? {
         let root = base.resolvingSymlinksInPath()
         for dir in sessions(root: root) {
             let laser = dir.appendingPathComponent("plugin_identify_reconstruct.log")
@@ -130,6 +143,8 @@ struct ScanStats: Sendable {
                 begin = earliest.text
             }
             var high = -1, failed = 0, tailFailed = 0, observed = false
+            let recentStart = last - 2_000
+            var recentFailures = 0
             var markers = [Int: Int]()
             var duplicates = Set<Int>()
             let matches = dir.appendingPathComponent("plugin_match.log")
@@ -150,6 +165,8 @@ struct ScanStats: Sendable {
                     observed = true
                     failed += 1
                     if ms >= last - 10_000 { tailFailed += 1 }
+                    if ms >= recentStart { recentFailures += 1 }
+                    observe?(.failure(offsetMS: ms - first))
                 }
                 return true
             }
@@ -159,6 +176,27 @@ struct ScanStats: Sendable {
             for id in duplicates { markers[id] = nil }
             let alignedLogs = matchRead && markers.count == ids.count && failed <= ids.count
             let paused = coverage && pointRead && currentPause == true && (previousTransition ?? first) <= first
+            var recentFirst = last, recentFrames = 0, recentZero = 0, zero = 0
+            for (id, stamp) in ids {
+                let count = markers[id]
+                if count == 0 { zero += 1 }
+                if stamp.milliseconds >= recentStart {
+                    recentFirst = min(recentFirst, stamp.milliseconds)
+                    recentFrames += 1
+                    if count == 0 { recentZero += 1 }
+                }
+                observe?(.frame(offsetMS: stamp.milliseconds - first, markers: count))
+            }
+            let span = last - recentFirst
+            let rate = recentFrames >= 3 && span >= 500 ? Double(recentFrames - 1) * 1000 / Double(span) : nil
+            let warning: String?
+            if recentZero > 0 {
+                warning = "近 2 秒有 \(recentZero) 帧未识别到标记点。请减速，让多个标记点同时入镜。"
+            } else if recentFailures > 0 {
+                warning = "近 2 秒有 \(recentFailures) 条匹配失败消息。若跟踪丢失，请回到已扫位置。"
+            } else {
+                warning = nil
+            }
             return ScanStats(start: begin, end: finish, frames: ids.count,
                              seconds: duration > 0 ? duration : -1,
                              fps: duration > 0 ? Double(ids.count - 1) / duration : -1,
@@ -168,9 +206,9 @@ struct ScanStats: Sendable {
                              complete: stopped && coverage && pointRead && alignedLogs,
                              tailFailures: duration >= 10 && alignedLogs ? tailFailed : -1,
                              matchedMarkers: observed ? markers.count : -1,
-                             zeroMarkers: observed ? markers.values.lazy.filter { $0 == 0 }.count : -1,
+                             zeroMarkers: observed ? zero : -1,
                              observedFailures: observed ? failed : -1,
-                             paused: paused)
+                             paused: paused, recentFPS: rate, trackingWarning: warning)
         }
         return nil
     }
@@ -234,9 +272,9 @@ struct ScanStats: Sendable {
 
     /// Read complete lines newest first. Ignore an unfinished final line, avoid
     /// mmap of live files, and stop as soon as we have crossed the scan boundary.
-    private static func tail(_ file: URL, root: URL, cap: Int, requireLineEnd: Bool = false,
-                             unfinished: (() -> Void)? = nil,
-                             _ consume: (LogLine) -> Bool) -> Bool {
+    fileprivate static func tail(_ file: URL, root: URL, cap: Int, requireLineEnd: Bool = false,
+                                 unfinished: (() -> Void)? = nil,
+                                 _ consume: (LogLine) -> Bool) -> Bool {
         guard file.resolvingSymlinksInPath().path == file.path,
               file.path.hasPrefix(root.path + "/"),
               (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
@@ -282,6 +320,44 @@ struct ScanStats: Sendable {
             }
             return floor == 0
         } catch { return false }
+    }
+}
+
+/// One infrared matching observation. The algorithm's index is not a count
+/// of saved frames, an estimate of frame loss, or a quality score.
+struct SpeckleStatus: Equatable, Sendable {
+    let timestamp: String
+    let index: Int
+
+    static func recent(base: URL) -> SpeckleStatus? {
+        let root = base.resolvingSymlinksInPath()
+        for dir in ScanStats.sessions(root: root) {
+            let file = dir.appendingPathComponent("plugin_match_speckle.log")
+            var latest: SpeckleStatus?
+            // At most 32 KiB per candidate. Stop on the first complete success.
+            _ = ScanStats.tail(file, root: root, cap: 32 << 10) { line in
+                guard let start = line.after("save frame data with main thread, match result=true,"),
+                      line.has("[plugin_match_speckle]"), let stamp = line.timestamp else { return true }
+                let fields = String(decoding: line.bytes[start...], as: UTF8.self)
+                    .split(separator: ",", omittingEmptySubsequences: false)
+                guard fields.count == 3,
+                      number(fields[0], prefix: "color_image_frame_id:") != nil,
+                      let index = number(fields[1], prefix: "alg_success_frame_index:"), index >= 0,
+                      number(fields[2], prefix: "save_color_image_index:") != nil else { return true }
+                latest = SpeckleStatus(timestamp: stamp.text, index: index)
+                return false
+            }
+            if let latest { return latest }
+        }
+        return nil
+    }
+
+    private static func number(_ field: Substring, prefix: String) -> Int? {
+        let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let digits = trimmed.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+        guard let n = Int(digits), String(n) == digits else { return nil }
+        return n
     }
 }
 

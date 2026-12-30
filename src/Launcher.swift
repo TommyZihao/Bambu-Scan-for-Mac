@@ -20,8 +20,22 @@ enum Launcher {
     /// Maintenance commands deliberately never download or install applications.
     @MainActor static func commandLine() {
         let args = CommandLine.arguments
-        guard args.count == 2, ["--check","--prepare","--stats","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
+        guard args.count == 2, ["--check","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
         do {
+            if args[1] == "--diagnose" {
+                print(Diagnostics.check().summary)
+                exit(0)
+            }
+            if args[1] == "--speckle" {
+                guard let status = SpeckleStatus.recent(base:Runtime.base) else {throw HelperFailure("暂无可核对的红外散斑匹配记录。")}
+                print("最近一次红外散斑匹配成功记录的帧索引为 \(status.index)。无法据此确认保存帧数或项目完整性。")
+                exit(0)
+            }
+            if args[1] == "--quality" {
+                guard let q = ScanQuality.recent(base:Runtime.base) else {throw HelperFailure("暂无可用的蓝光扫描记录。")}
+                print(q.text,terminator:"")
+                exit(0)
+            }
             if args[1] == "--stats" {
                 guard let s = ScanStats.recent(base:Runtime.base) else {throw HelperFailure("暂无可用的激光扫描记录。")}
                 print(s.csv,terminator:"")

@@ -27,22 +27,23 @@ def check_digest(path, expected):
         raise RuntimeError(f"文件版本或路径与测试配置不符，已停止。{path.name}")
 
 
-def busy():
-    rows = sp.check_output(["/bin/ps", "-axww", "-o", "uid=,comm="], text=True)
+def _scan_processes():
+    rows = sp.check_output(["/bin/ps", "-axww", "-o", "uid=,pid=,comm="], text=True)
+    processes = {}
     for line in rows.splitlines():
-        who, _, name = line.strip().partition(" ")
-        if who != str(os.geteuid()):
+        fields = line.split(None, 2)
+        if len(fields) != 3 or fields[0] != str(os.geteuid()) or not fields[1].isdigit():
             continue
-        command = name.strip().replace("\\", "/")
-        if command.endswith(("/BambuScanLauncher", "/Bambu Scan.exe", "/bambuscan-engine")):
-            return True
-        if "S1ScanHelper/" in command and command.endswith("/wineserver"):
-            return True
-        if "Bambu Scan (macport).app/" in command and command.endswith("/wineserver"):
-            return True
-        if "/s1-session-" in command and command.endswith("/wineserver"):
-            return True
-    return False
+        command = fields[2].strip().replace("\\", "/")
+        wine = command.endswith("/wineserver") and any(
+            tag in command for tag in ("S1ScanHelper/", "Bambu Scan (macport).app/", "/s1-session-"))
+        if wine or command.endswith(("/BambuScanLauncher", "/Bambu Scan.exe", "/bambuscan-engine")):
+            processes[int(fields[1])] = command
+    return processes
+
+
+def busy():
+    return bool(_scan_processes())
 
 
 def prepare(session):
@@ -188,27 +189,45 @@ def watch(session, launched):
     previews = set()
     stops = Stops(BASE/"Logs/wine.log")
     running = loaded = False
+    launcher = None
+    replaced = False
+    windows = []
     last_exit = None
     retry = 0
     while True:
-        if busy():
-            running = True
-            last_exit = None
-        elif running:
-            if last_exit is None:
-                last_exit = time.monotonic()
-            elif time.monotonic() - last_exit > 5:
-                break
-        elif time.time_ns() > launched + 90_000_000_000:
-            raise RuntimeError("启动超时。请检查 macport 窗口，工具没有关闭任何进程。")
+        processes = _scan_processes()
+        launchers = {pid for pid, name in processes.items() if name.endswith("/BambuScanLauncher")}
+        # A restart can occur entirely between polls, even with a Wine helper
+        # still running. Never adopt a different launcher or reopen the shared
+        # logs after a new process appears during the old session's exit grace.
+        if (launcher is not None and launchers and launcher not in launchers) or (
+                last_exit is not None and processes):
+            replaced = True
+            break
         if not loaded and any((session/"samples").glob("bridge-*.s1trace")):
             loaded = True
             print("临时计时库已加载。设备在线后请手持扫描，暂停后等待报告。", flush=True)
+        if processes:
+            if launcher is None and launchers:
+                launcher = min(launchers)
+            running = True
+        elif running:
+            if last_exit is None:
+                last_exit = time.monotonic()
+                if loaded:
+                    windows = read_windows(BASE) or windows
+            elif time.monotonic() - last_exit > 5:
+                break
+            time.sleep(1)
+            continue
+        elif time.time_ns() > launched + 90_000_000_000:
+            raise RuntimeError("启动超时。请检查 macport 窗口，工具没有关闭任何进程。")
         if stops.changed():
             retry = 3
             ready = time.monotonic() + 1.5
         if loaded and retry and time.monotonic() >= ready:
-            _render(session, read_windows(BASE), launched, previews, preview=True, allow_partial=retry == 1)
+            windows = read_windows(BASE)
+            _render(session, windows, launched, previews, preview=True, allow_partial=retry == 1)
             retry -= 1
             ready = time.monotonic() + 2
         time.sleep(1)
@@ -216,13 +235,13 @@ def watch(session, launched):
     # scans that had full frame coverage in an earlier, still-open trace.
     done = set()
     if loaded:
-        render(session, read_windows(BASE), launched, done)
+        render(session, windows if replaced else read_windows(BASE), launched, done)
     if not done:
         if previews:
             print("退出时无法重新核对记录，已保留暂停预览。")
         else:
             print("未找到同一时段的暂停扫描和计时数据。没有用旧记录替代。")
-    if not busy():
+    if not replaced and not busy():
         shutil.rmtree(session/"wine")
 
 
