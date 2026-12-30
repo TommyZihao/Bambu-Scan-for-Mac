@@ -65,4 +65,4 @@
 
 ## 代码和许可
 
-[原始文件](source/)及 [MIT 许可证](LICENSE)来自 bambu-scan-macport 贡献者。[补丁](fairshare.patch)由 danielkaramyshev 在 PR #26 提交，改变 Unix 侧 CUDA 客户端全局互斥锁的调度策略。构建脚本核对应用补丁后的 Git 文件对象 `b716c8b104fb7102a26d04af34741b7c988db829`。库采用本地临时签名和强化运行时，未经过 Apple 公证。
+[原始文件](source/)及 [MIT 许可证](LICENSE)来自 bambu-scan-macport 贡献者。[补丁](fairshare.patch)由 danielkaramyshev 在 PR #26 提交，采用上游合并版本 [4dd142a](https://github.com/Zhujingxi/bambu-scan-macport/commit/4dd142a)。公平锁单独初始化，成功后才切换，失败时保留默认锁。文中历史计时来自合并前的补丁。构建脚本核对应用补丁后的 Git 文件对象 `ca0fa9691a6328a7f3315a37fddd6d4e1556bf28`。库采用本地临时签名和强化运行时，未经过 Apple 公证。
