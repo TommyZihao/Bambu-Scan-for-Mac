@@ -13,6 +13,13 @@ struct PerformanceHistory {
     private var session: Date?
     private(set) var warning: String?
 
+    // Changing modality must not mix blue input FPS and infrared matches/s.
+    mutating func resetInput() {
+        lastFrame = nil
+        warning = nil
+        samples = samples.map { Sample(time:$0.time, cpu:$0.cpu, gpu:$0.gpu, gib:$0.gib, input:nil) }
+    }
+
     mutating func update(now: Date, launch: Date?, live: LiveMetrics, end: String?,
                          complete: Bool, fps: Double?, warning: String?) {
         let t = now.timeIntervalSinceReferenceDate

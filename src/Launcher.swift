@@ -26,8 +26,29 @@ enum Launcher {
     /// Maintenance commands deliberately never download or install applications.
     @MainActor static func commandLine() {
         let args = CommandLine.arguments
-        guard args.count == 2, ["--check","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
+        guard args.count == 2, ["--check","--connection","--infrared","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
         do {
+            if args[1] == "--connection" {
+                let launch = Runtime.startTime(of: Runtime.activeApp)
+                let device = Device.inspect()
+                let now = Date()
+                let observation = LinkMonitor().observation(base: Runtime.base, since: launch, usbID: device.attachment, now: now)
+                let facts = LinkEvidence.read(base: Runtime.base, since: observation.since, now: now)
+                let hints = Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now)
+                guard launch == Runtime.startTime(of: Runtime.activeApp), device.attachment == Device.inspect().attachment else {
+                    throw HelperFailure("会话或设备正在变化，请稍后再试。")
+                }
+                print(ConnectionSnapshot(device:device.description, link:observation.state, evidence:facts, hints:hints).summary)
+                exit(0)
+            }
+            if args[1] == "--infrared" {
+                let launch = Runtime.startTime(of: Runtime.activeApp)
+                guard let ir = InfraredMonitor().recent(base: Runtime.base, since: launch) else {
+                    throw HelperFailure("暂无可核对的红外散斑扫描区间。")
+                }
+                print(ir.csv, terminator:"")
+                exit(0)
+            }
             if args[1] == "--diagnose" {
                 print(Diagnostics.check().summary)
                 exit(0)

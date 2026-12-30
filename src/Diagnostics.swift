@@ -187,12 +187,12 @@ enum Diagnostics {
         if let discovery, link != .online, link != .idle {
             switch discovery {
             case .scanning:
-                add("wifi", "近期无线搜索", .info, "已收到周边网络，等待设备列表更新")
+                add("wifi", "近期无线搜索", .info, "软件已返回网络列表，可能来自缓存")
             case .unavailable:
                 add("wifi", "近期无线搜索", .warning, "未检测到可用网络或无线搜索失败",
                     "请检查 Wi-Fi 是否开启，并核对定位与本地网络权限。")
             case .noScanner:
-                add("wifi", "近期无线搜索", .warning, "能收到周边网络，设备列表未发现 S1",
+                add("wifi", "近期无线搜索", .warning, "搜索列表中未见 S1，可能有缓存",
                     "请确认 S1 已开启无线连接，靠近 Mac 后重新搜索。")
             case .found:
                 add("wifi", "近期无线搜索", .info, "发现可选设备，尚待确认握手",

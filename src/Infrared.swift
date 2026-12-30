@@ -1,0 +1,513 @@
+import Darwin
+import Foundation
+
+enum InfraredState: String, Sendable {
+    case scanning, pausing, paused, ended
+}
+
+/// Counts are observations in the matching log, never saved frames or an
+/// inference from an algorithm index. Missing counters use -1.
+struct InfraredStats: Equatable, Sendable {
+    let start, end: String
+    let timestamp: String?
+    let index, successes, failures, pointPeak: Int
+    let seconds: Double
+    let rate, recentRate: Double?
+    let state: InfraredState
+    let warning: String?
+    let complete: Bool
+    fileprivate let began: Date
+    fileprivate let confirmed: Date?
+    fileprivate let session: String
+    var identity: String { start }
+    var paused: Bool { state == .paused }
+    var isActive: Bool { state == .scanning || state == .pausing }
+
+    var csv: String {
+        let header = "state,interval_complete,seconds,success_messages,failure_messages,success_messages_per_second,peak_points"
+        func count(_ n: Int) -> String { n < 0 ? "" : String(n) }
+        let row = [state.rawValue, complete ? "1" : "0", String(seconds), count(successes),
+                   count(failures), rate.map { String($0) } ?? "", count(pointPeak)]
+        return header + "\n" + row.joined(separator: ",") + "\n"
+    }
+
+    /// Recheck fresh source files before each backup, including delayed retries.
+    func backupWindow(base: URL, since launch: Date, now: Date = Date()) -> ClosedRange<Date>? {
+        guard complete, paused, let confirmed, launch <= began,
+              (0...90).contains(now.timeIntervalSince(confirmed)),
+              let fresh = InfraredMonitor().recent(base: base, since: launch, now: now, force: true),
+              fresh.complete, fresh.paused, fresh.session == session,
+              fresh.began == began, fresh.confirmed == confirmed, fresh.end == end,
+              fresh.timestamp == timestamp, fresh.index == index,
+              fresh.successes == successes, fresh.failures == failures else { return nil }
+        return began...confirmed.addingTimeInterval(15)
+    }
+}
+
+struct InfraredBackupTrigger {
+    private var latest: String?
+    private var consumed = false
+
+    mutating func update(_ stats: InfraredStats?, enabled: Bool, running: Bool) -> Bool {
+        guard enabled && running else { self = Self(); return false }
+        guard let stats else { return false }
+        if let latest, stats.start < latest { return false }
+        let first = latest == nil
+        if latest != stats.start {
+            latest = stats.start
+            // A previously paused scan must not become eligible merely because
+            // a delayed plugin write completed after opening the assistant.
+            consumed = first && !stats.isActive
+        }
+        guard !consumed, stats.paused, stats.complete else { return false }
+        consumed = true
+        return true
+    }
+}
+
+/// One monitor per polling queue. An unchanged file only needs metadata.
+/// Appends re-read a small boundary, while backup checks always start cold.
+final class InfraredMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private let clock = IRClock()
+    private var wine = IRStream(IRScan())
+    private var matches = IRStream(IRMatches())
+    private var laser = IRStream(IRLaser())
+
+    func recent(base: URL, since launch: Date?, now: Date = Date(), force: Bool = false) -> InfraredStats? {
+        lock.lock()
+        defer { lock.unlock() }
+        let root = base.resolvingSymlinksInPath()
+        let nowMS = IRClock.milliseconds(now)
+        let floor = launch.map(IRClock.milliseconds) ?? 0
+        guard floor <= nowMS else { return nil }
+        let refresh = clock.updateZone() || force
+        let readWine = wine.read(root.appendingPathComponent("Logs/wine.log"), cap: 12 << 20,
+                        key: floor, force: refresh, initial: IRScan()) { value, line in
+            value.consume(line, clock: self.clock, floor: floor)
+        }
+        guard readWine else { return nil }
+        let scan = wine.value
+        guard let start = scan.begin, start >= floor, start <= nowMS, scan.infrared else { return nil }
+        let folders = ScanStats.sessions(root: root)
+        guard let dir = folders.first,
+              dir.path == dir.resolvingSymlinksInPath().path,
+              let session = clock.session(dir.lastPathComponent), session <= start,
+              session >= (floor / 1000) * 1000 else { return nil }
+        let laserFile = dir.appendingPathComponent("plugin_identify_reconstruct.log")
+        let matcher = dir.appendingPathComponent("plugin_match_speckle.log")
+        let laserRead = laser.read(laserFile, cap: 4 << 20, key: start, force: refresh, initial: IRLaser()) {
+            value, line in
+            guard line.has("laser3d num(src) = ") else { return }
+            guard let time = self.clock.time(line) else { value.invalid = true; return }
+            if time >= start { value.found = true }
+        }
+        guard !laser.value.found else { return nil }
+        let read = matches.read(matcher, cap: 16 << 20, key: start, force: refresh, initial: IRMatches()) {
+            value, line in
+            value.consume(line, clock: self.clock, start: start)
+        }
+        let m = matches.value
+        let live = launch != nil
+        let state: InfraredState = live ? scan.state : .ended
+        let first = m.firstSuccess
+        let end = m.last ?? start
+        let pause = scan.confirmed
+        let durationEnd = scan.request ?? scan.exit ?? (live ? nowMS : end)
+        let duration = Double(max(0, durationEnd - start)) / 1000
+        var rate: Double?
+        if let first, let last = m.lastSuccess, last > first, m.successes > 1 {
+            rate = Double(m.successes - 1) * 1000 / Double(last - first)
+        }
+        let recent = state == .scanning ? m.recentRate(now: nowMS) : nil
+        let warning: String?
+        if state == .pausing && (scan.pauseError || nowMS - (scan.request ?? scan.exit ?? nowMS) >= 8_000) {
+            warning = "暂停尚未完成。请保持连接，等待软件确认，避免强制退出。"
+        } else if state == .scanning && nowMS - start >= 8_000 && first == nil {
+            warning = "开始扫描后仍未看到红外匹配成功记录。请核对预览和设备连接。"
+        } else if state == .scanning, let last = m.lastSuccess, nowMS - last >= 8_000 {
+            warning = "红外匹配已超过 8 秒没有新增成功记录。请回到已扫位置核对跟踪。"
+        } else if state == .paused && first == nil {
+            warning = "已暂停，未看到红外匹配成功记录。请先核对扫描结果。"
+        } else {
+            warning = nil
+        }
+        // Session creation is logged to whole seconds. The exact start and all
+        // match events, however, must belong to this launch and this interval.
+        let evidence = state == .paused && scan.validPause(now: nowMS) &&
+            m.validInterval(start: start, exit: scan.exit) && read &&
+            wine.complete && matches.complete && !laser.value.invalid &&
+            ((laserRead && laser.complete) || laser.absent) &&
+            wine.unchanged && matches.unchanged && laser.unchanged &&
+            ScanStats.sessions(root: root).first == dir
+        return InfraredStats(start: clock.text(start), end: clock.text(end),
+                             timestamp: m.lastSuccess.map(clock.text), index: m.index,
+                             successes: read ? m.successes : -1, failures: read ? m.failures : -1,
+                             pointPeak: scan.peak, seconds: duration, rate: rate, recentRate: recent,
+                             state: state, warning: warning, complete: evidence,
+                             began: IRClock.date(start), confirmed: pause.map(IRClock.date),
+                             session: dir.lastPathComponent)
+    }
+}
+
+private struct IRLaser {
+    var invalid = false
+    var found = false
+}
+
+private struct IRScan {
+    var begin, request, exit, confirmed: Int?
+    var peak = -1
+    var infrared = false
+    var pauseError = false
+    private var mode: Bool?
+    private var modeAt: Int?
+    private var confirmedMode = false
+    private var invalid = false
+    private var ended = false
+    private var lastState = 0
+    var state: InfraredState {
+        if ended { return .ended }
+        if confirmed != nil { return .paused }
+        if request != nil || exit != nil || pauseError { return .pausing }
+        return .scanning
+    }
+
+    mutating func consume(_ line: IRLine, clock: IRClock, floor: Int) {
+        let status = line.has("Scan status changed from ")
+        let setting = line.has("light_source_mode ") && line.has("scan_mode ")
+        let point = line.has("SlotUpdateScanPointCount:")
+        let asking = line.has("PauseScan:") && line.has("Pause scan.")
+        let finished = line.has("Async scan pause finished:")
+        let timeout = line.has("Wait scan pause timeout")
+        let lost = line.has("[DeviceHomeSync] toolbar device status changed:") && line.has("online=false")
+        guard status || setting || point || asking || finished || timeout || lost else { return }
+        guard let t = clock.time(line) else { if !point { invalid = true }; return }
+        guard t >= floor else { return }
+        if point {
+            if let begin, t >= begin, !ended, t <= (confirmed ?? Int.max),
+               let count = line.number(" count=") { peak = max(peak, count) }
+            return
+        }
+        if setting {
+            let ir = line.number("light_source_mode ") == 0 &&
+                line.number("laser_line_mode ", signed: true) == -1
+            mode = ir
+            modeAt = t
+            if let begin, t >= begin {
+                if !ir { infrared = false; invalid = true }
+                else if t - begin <= 3_000 && !invalid { infrared = true; confirmedMode = true }
+            }
+            return
+        }
+        if status {
+            guard let i = line.after("Scan status changed from ") else { return }
+            let fields = String(decoding: line.bytes[i...], as: UTF8.self).split(whereSeparator: { $0.isWhitespace })
+            guard fields.count == 3, fields[1] == "to", let before = Int(fields[0]), let after = Int(fields[2]),
+                  before >= 0, after >= 0, String(before) == fields[0], String(after) == fields[2] else {
+                invalid = true
+                return
+            }
+            if before != 7 && after == 7 {
+                let oldMode = mode, oldTime = modeAt, reversed = t <= lastState
+                self = IRScan()
+                mode = oldMode
+                modeAt = oldTime
+                infrared = oldMode == true
+                confirmedMode = infrared && oldTime.map { (0...3_000).contains(t - $0) } == true
+                begin = t
+                invalid = reversed
+            } else if begin != nil {
+                if before == 7 && after == 8 && exit == nil { exit = t }
+                else if before != 7 || after != 7 { ended = true }
+                else if exit != nil { invalid = true }
+                if t < lastState { invalid = true }
+            }
+            lastState = t
+            return
+        }
+        guard let begin, t >= begin, !ended else { return }
+        if asking {
+            if request != nil || exit != nil { invalid = true }
+            request = t
+        } else if finished {
+            // The same SDK callback also reports a successful *start* (7).
+            if line.number("scan_status=") == 7 && request == nil && exit == nil { return }
+            if let end = line.after("Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false"),
+               end == line.bytes.count || (end + 1 == line.bytes.count && line.bytes[end] == 13),
+               exit != nil && confirmed == nil {
+                confirmed = t
+            } else { pauseError = true; invalid = true }
+        } else if timeout { pauseError = true; invalid = true }
+        else if lost { invalid = true }
+    }
+
+    func validPause(now: Int) -> Bool {
+        guard confirmedMode, !invalid, !ended, let begin, let request, let exit, let confirmed else { return false }
+        return begin <= request && request <= exit && exit <= confirmed && confirmed <= now &&
+            confirmed - request <= 15_000 && now - confirmed <= 90_000
+    }
+}
+
+private struct IRMatches {
+    var firstSuccess, lastSuccess, last: Int?
+    var index = -1, successes = 0, failures = 0
+    private var invalid = false
+    private var recent: [Int] = []
+    private var previous: Int?
+
+    mutating func consume(_ line: IRLine, clock: IRClock, start: Int) {
+        guard line.has("match result=") else { return }
+        guard let t = clock.time(line) else { invalid = true; return }
+        let good = line.has("save frame data with main thread, match result=true,") ||
+            line.has("save frame data with find back thread, match result=true,")
+        let bad = line.has("Don't save frame data , match result=false,")
+        if t < start {
+            if last != nil { invalid = true }
+            if good { previous = line.number("alg_success_frame_index:") }
+            return
+        }
+        guard good != bad, line.has("[plugin_match_speckle]"),
+              let n = line.matchIndex(failed: bad) else {
+            invalid = true
+            return
+        }
+        if let last, t < last { invalid = true }
+        last = max(t, last ?? t)
+        if bad { failures += 1; return }
+        // A resume may preserve the previous run's sequence or restart at zero.
+        let expected = successes == 0 ? (previous ?? -1) + 1 : index + 1
+        if (n != expected && !(successes == 0 && n == 0)) || t - (lastSuccess ?? t) > 8_000 { invalid = true }
+        successes += 1
+        index = n
+        if firstSuccess == nil { firstSuccess = t }
+        lastSuccess = t
+        recent.append(t)
+        if recent.count > 512 { recent.removeFirst(256) }
+    }
+
+    func validInterval(start: Int, exit: Int?) -> Bool {
+        guard !invalid, let exit, let firstSuccess, let lastSuccess, let last else { return false }
+        return firstSuccess - start <= 8_000 && last <= exit && exit - lastSuccess <= 8_000
+    }
+
+    func recentRate(now: Int) -> Double? {
+        let times = recent.filter { (0...2_000).contains(now - $0) }
+        guard times.count >= 3, let a = times.first, let b = times.last, b - a >= 500 else { return nil }
+        return Double(times.count - 1) * 1000 / Double(b - a)
+    }
+}
+
+/// Log timestamps are machine-local wall clock times. Verify round trips;
+/// a malformed date must never silently roll over into another scan.
+private final class IRClock {
+    private var zone = TimeZone.current
+    private let stamp = DateFormatter()
+    private let folder = DateFormatter()
+    private var key = ""
+    private var whole = 0
+
+    init() {
+        for formatter in [stamp, folder] {
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = zone
+            formatter.isLenient = false
+        }
+        stamp.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        folder.dateFormat = "yyyyMMdd_HHmmss"
+    }
+
+    func updateZone() -> Bool {
+        guard zone != TimeZone.current else { return false }
+        zone = .current
+        key = ""
+        stamp.timeZone = zone
+        folder.timeZone = zone
+        return true
+    }
+
+    static func milliseconds(_ date: Date) -> Int {
+        Int((date.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    static func date(_ ms: Int) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+    func text(_ ms: Int) -> String {
+        stamp.string(from: Self.date(ms - ms % 1000)) + String(format: ".%03d", ms % 1000)
+    }
+
+    func session(_ name: String) -> Int? {
+        guard let date = folder.date(from: name), folder.string(from: date) == name else { return nil }
+        return Self.milliseconds(date)
+    }
+
+    func time(_ line: IRLine) -> Int? {
+        let b = line.bytes
+        guard b.count >= 25 else { return nil }
+        // Wine starts with a timestamp, the plugin starts with a thread ID.
+        for i in 0...min(24, b.count - 25) where b[i] == 91 && b[i + 1] == 50 && b[i + 2] == 48 {
+            guard b[i+5] == 45, b[i+8] == 45, b[i+11] == 32, b[i+14] == 58, b[i+17] == 58,
+                  b[i+20] == 46, b[i+24] == 93 else { continue }
+            let second = String(decoding: b[(i+1)..<(i+20)], as: UTF8.self)
+            if second != key {
+                guard let date = stamp.date(from: second), stamp.string(from: date) == second else { return nil }
+                key = second
+                whole = Self.milliseconds(date)
+            }
+            var fraction = 0
+            for c in b[(i+21)...(i+23)] {
+                guard c >= 48 && c <= 57 else { return nil }
+                fraction = fraction * 10 + Int(c - 48)
+            }
+            return whole + fraction
+        }
+        return nil
+    }
+}
+
+private struct IRLine {
+    let bytes: UnsafeRawBufferPointer
+
+    func after(_ text: StaticString) -> Int? {
+        let n = text.utf8CodeUnitCount
+        guard let base = bytes.baseAddress, bytes.count >= n,
+              let match = memmem(base, bytes.count, text.utf8Start, n) else { return nil }
+        return base.distance(to: UnsafeRawPointer(match)) + n
+    }
+    func has(_ text: StaticString) -> Bool { after(text) != nil }
+
+    func matchIndex(failed: Bool) -> Int? {
+        guard let image = number("color_image_frame_id:"),
+              let index = number("alg_success_frame_index:", signed: failed),
+              let save = number("save_color_image_index:", signed: true),
+              let start = after(failed ? "match result=false," : "match result=true,") else { return nil }
+        let payload = " color_image_frame_id:\(image), alg_success_frame_index:\(index),save_color_image_index:\(save)"
+        let end = bytes.last == 13 ? bytes.count - 1 : bytes.count
+        guard start <= end, bytes[start..<end].elementsEqual(payload.utf8) else { return nil }
+        return index
+    }
+
+    func number(_ key: StaticString, signed: Bool = false) -> Int? {
+        guard var i = after(key), i < bytes.count else { return nil }
+        let negative = signed && bytes[i] == 45
+        if negative { i += 1 }
+        let begin = i
+        var n = 0
+        while i < bytes.count, bytes[i] >= 48, bytes[i] <= 57 {
+            guard i - begin < 15 else { return nil }
+            n = n * 10 + Int(bytes[i] - 48)
+            i += 1
+        }
+        guard i > begin, i == bytes.count || [9, 13, 32, 44].contains(bytes[i]) else { return nil }
+        return negative ? -n : n
+    }
+}
+
+private struct IRStamp: Equatable {
+    let dev: dev_t, inode: ino_t
+    let size, modified, nanos, changed, ticks: Int
+
+    init(_ st: stat) {
+        dev = st.st_dev
+        inode = st.st_ino
+        size = Int(st.st_size)
+        modified = st.st_mtimespec.tv_sec
+        nanos = st.st_mtimespec.tv_nsec
+        changed = st.st_ctimespec.tv_sec
+        ticks = st.st_ctimespec.tv_nsec
+    }
+}
+
+/// Keep only aggregate state, a file signature and a short boundary hash.
+/// A partial write is replayed on the next append. Truncated tails are for
+/// display only and cannot authorize a backup.
+private struct IRStream<Value> {
+    private(set) var value: Value
+    private(set) var complete = false
+    private(set) var absent = false
+    private var path: URL?
+    private var stamp: IRStamp?
+    private var key = 0
+    private var cursor = 0, anchor = 0
+    private var clipped = false
+
+    init(_ initial: Value) { value = initial }
+
+    var unchanged: Bool {
+        guard let path, path.resolvingSymlinksInPath().path == path.path else { return false }
+        var st = stat()
+        if lstat(path.path, &st) != 0 { return absent && errno == ENOENT }
+        return !absent && stamp == IRStamp(st)
+    }
+
+    mutating func read(_ file: URL, cap: Int, key: Int, force: Bool, initial: Value,
+                       _ consume: (inout Value, IRLine) -> Void) -> Bool {
+        guard file.resolvingSymlinksInPath().path == file.path else { self = Self(initial); return false }
+        var st = stat()
+        guard lstat(file.path, &st) == 0 else {
+            let missing = errno == ENOENT
+            self = Self(initial)
+            path = file
+            absent = missing
+            return false
+        }
+        guard st.st_mode & S_IFMT == S_IFREG, st.st_size >= 0 else { self = Self(initial); return false }
+        let current = IRStamp(st)
+        let reuse = !force && file == path && key == self.key
+        if reuse && stamp == current { return true }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { self = Self(initial); return false }
+        defer { close(fd) }
+        guard fstat(fd, &st) == 0, current == IRStamp(st) else { self = Self(initial); return false }
+        let size = current.size
+        // Retain enough overlap to include the timestamp of the last row.
+        // Plugin payloads often have identical numeric suffixes after a restart.
+        let overlap = 16_385
+        var offset = max(0, size - cap)
+        var skip = 0
+        if reuse, let stamp, stamp.dev == current.dev, stamp.inode == current.inode,
+           stamp.size < size, size - cursor + overlap <= cap, cursor > 0 {
+            skip = min(overlap, cursor)
+            offset = cursor - skip
+        }
+        var data = Data(count: size - offset)
+        let ok = data.withUnsafeMutableBytes { (b: UnsafeMutableRawBufferPointer) -> Bool in
+            var pos = 0
+            while pos < b.count {
+                let n = pread(fd, b.baseAddress! + pos, b.count - pos, off_t(offset + pos))
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return false }
+                pos += n
+            }
+            return true
+        }
+        guard ok else { self = Self(initial); return false }
+        if skip > 0 && data.prefix(skip).hashValue != anchor {
+            return read(file, cap: cap, key: key, force: true, initial: initial, consume)
+        }
+        if skip == 0 {
+            value = initial
+            clipped = offset > 0
+        }
+        var pos = skip
+        data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            guard let base = b.baseAddress else { return }
+            while pos < b.count, let p = memchr(base + pos, 10, b.count - pos) {
+                let end = base.distance(to: UnsafeRawPointer(p))
+                if end - pos > 16_384 { clipped = true }
+                else if pos < end && (pos > 0 || offset == 0) {
+                    consume(&value, IRLine(bytes: UnsafeRawBufferPointer(rebasing: b[pos..<end])))
+                }
+                pos = end + 1
+            }
+        }
+        cursor = offset + pos
+        anchor = data[max(0, pos - overlap)..<pos].hashValue
+        path = file
+        self.key = key
+        absent = false
+        stamp = current
+        complete = !clipped && size <= cap && cursor == size
+        return true
+    }
+}

@@ -59,6 +59,16 @@ swiftc -swift-version 5 -O -warnings-as-errors src/Reconnect.swift tests/Reconne
 build/test-reconnect
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device}.swift tests/DeviceTests.swift -o build/test-device
 build/test-device
+swiftc -swift-version 5 -O -warnings-as-errors src/ScanProtection.swift tests/ScanProtectionTests.swift -o build/test-protection
+build/test-protection
+swiftc -swift-version 5 -O -warnings-as-errors src/LinkEvidence.swift tests/LinkEvidenceTests.swift -o build/test-link-evidence
+build/test-link-evidence
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,ConnectionJournal}.swift tests/ConnectionJournalTests.swift -o build/test-journal
+build/test-journal
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared}.swift tests/InfraredTests.swift -o build/test-infrared
+build/test-infrared
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused
+build/test-paused
 ./bridge/usb/test.sh
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh

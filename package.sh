@@ -6,6 +6,9 @@ cd "$(dirname "$0")"
 app=$(cat build/app-path)
 stage=$(dirname "$app")
 v=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+if [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == *.preview ]]; then
+    v="$v-preview"
+fi
 file="S1-Scan-for-Mac-$v-arm64.dmg"
 mkdir -p dist
 if [[ -e "dist/$file" ]]; then

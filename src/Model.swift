@@ -17,6 +17,17 @@ final class ScanModel: ObservableObject {
         guard let speckle, speckle.timestamp > (stats?.end ?? "") else { return nil }
         return speckle
     }
+    @Published private(set) var infrared: InfraredStats?
+    var showingInfrared: Bool { infrared != nil || recentInfrared != nil }
+    @Published private(set) var storage = StorageStatus(bytes: -1)
+    @Published private(set) var flowWarning: String?
+    @Published private(set) var connection: ConnectionSnapshot?
+    @Published private(set) var journal = ConnectionJournal()
+    @Published private(set) var retrySeconds = 0
+    private var wantsConnection = false
+    private var watch = InputWatch()
+    private let irMonitor = InfraredMonitor()
+    private var irTrigger = InfraredBackupTrigger()
     @Published var askDownload = false
     @Published var busy = false
     @Published var message = ""
@@ -41,6 +52,9 @@ final class ScanModel: ObservableObject {
     @Published var backingUp = false
     @Published var backupText = ""
     @Published var backupFailed = false
+    @Published var missedPause = false
+    private var pending = PendingPause()
+    private var backupGeneration = 0
     @Published var hasBackups = false
     @Published var backupFolder = ProjectBackup.root(in: Runtime.support)
     private let monitor = ScanMonitor()
@@ -60,8 +74,25 @@ final class ScanModel: ObservableObject {
     }
 
     func resetBackupTrigger() {
+        backupGeneration &+= 1
+        if pending.take() != nil { missedPause = true }
         trigger = BackupTrigger()
+        irTrigger = InfraredBackupTrigger()
     }
+
+    func selectConnection(_ selected: Bool) {
+        wantsConnection = selected
+        if selected { refresh(full:false) }
+    }
+
+    func toggleJournal() {
+        if journal.recording { journal.stop() }
+        else {
+            journal.begin()
+            refresh(full:false)
+        }
+    }
+
     var setup: Bool { mac == nil || !installed }
     var needsMac: Bool { mac == nil }
 
@@ -73,20 +104,30 @@ final class ScanModel: ObservableObject {
         running = app != nil
         if session != launch {
             resetBackupTrigger()
+            connection = nil
+            watch = InputWatch()
             link = launch == nil ? .idle : .waiting
         }
         let force = session != launch || full
         session = launch
         let monitor = self.monitor, links = self.links, backup = ProjectBackup.root(in: Runtime.support)
+        let details = wantsConnection || journal.recording
+        let irMonitor = self.irMonitor
         let verifyIdle = reconnect.isArmed && launch == nil
         polling.async {
             let mac = full ? S1Install.findMac() : nil
             let rosetta = full && Runtime.rosetta
             let recommended = full ? Diagnostics.recommended(mac: mac) : nil
             let device = Device.inspect()
-            let link = links.recent(base: Runtime.base, since: launch, usbID: device.attachment, force: force)
+            let now = Date()
+            let observation = links.observation(base: Runtime.base, since: launch, usbID: device.attachment, now: now, force: force)
+            let link = observation.state
+            let evidence = details ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
+            let hints = details ? Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now) : Diagnostics.Hints()
+            let storage = StorageStatus(bytes: Runtime.free)
             let stats = monitor.recent(base: Runtime.base, force: force)
             let speckle = SpeckleStatus.recent(base: Runtime.base)
+            let ir = irMonitor.recent(base: Runtime.base, since: launch, force: force)
             let live = LiveMetrics.sample()
             let previous = Runtime.support.appendingPathComponent("BambuScan Backups")
             let current = (try? FileManager.default.contentsOfDirectory(atPath: backup.path)) ?? []
@@ -106,6 +147,7 @@ final class ScanModel: ObservableObject {
                 self.running = active != nil
                 guard Runtime.startTime(of: active) == launch, active?.processIdentifier == pid else {
                     self.link = self.running ? .waiting : .idle
+                    self.connection = nil
                     self.history = PerformanceHistory()
                     self.live = .empty
                     self.refresh(full: full)
@@ -118,19 +160,41 @@ final class ScanModel: ObservableObject {
                 self.wiredID = current.attachment
                 guard device.attachment == current.attachment else {
                     self.link = self.running ? .waiting : .idle
+                    self.connection = nil
                     self.waitingForHandshake = self.running
                     self.refresh(full: full, launchAfterCheck: launchAfterCheck, launchAuto: launchAuto)
                     return
                 }
+                let sampled = Date()
                 self.link = link
-                self.waitingForHandshake = self.grace.waiting(now: Date(), session: launch,
+                self.waitingForHandshake = self.grace.waiting(now: sampled, session: launch,
                     usbID: device.attachment, online: link == .online)
+                self.retrySeconds = self.grace.remaining(now: sampled)
                 if self.waitingForHandshake { self.link = .waiting }
+                if details {
+                    let snapshot = ConnectionSnapshot(device: current.description, link: self.link, evidence: evidence, hints: hints)
+                    self.connection = snapshot
+                    if self.journal.recording { self.journal.observe(snapshot) }
+                } else {
+                    self.connection = nil
+                }
+                self.storage = storage
+                let previouslyIR = self.showingInfrared
                 self.stats = stats
                 if self.speckle != speckle { self.speckle = speckle }
-                self.history.update(now: Date(), launch: launch, live: live, end: stats?.end,
-                                    complete: self.recentInfrared != nil || stats?.complete == true || stats?.paused == true,
-                                    fps: stats?.recentFPS, warning: stats?.trackingWarning)
+                self.infrared = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
+                let usingIR = self.showingInfrared
+                if previouslyIR != usingIR { self.history.resetInput() }
+                let finished = stats?.complete == true || stats?.paused == true
+                self.history.update(now: sampled, launch: launch, live: live,
+                    end: usingIR ? self.infrared?.timestamp : stats?.end,
+                    complete: usingIR ? self.infrared?.state != .scanning : finished,
+                    fps: usingIR ? self.infrared?.recentRate : stats?.recentFPS,
+                    warning: usingIR ? nil : stats?.trackingWarning)
+                let blueWarning = self.watch.warning(now: sampled, session: launch,
+                    freshFrame: self.history.samples.last?.input != nil, end: stats?.end,
+                    pointPeak: stats?.pointPeak ?? -1, finished: usingIR || finished)
+                self.flowWarning = usingIR ? self.infrared?.warning : (blueWarning ?? self.history.warning)
                 if self.wantsQuality { self.loadQuality(force: false) }
                 if live != self.live { self.live = live }
                 self.backupFolder = folder
@@ -151,21 +215,24 @@ final class ScanModel: ObservableObject {
                    self.rosetta, !self.setup, !self.running {
                     self.launch(launchAuto ? nil : target)
                 }
-                let enabled = self.recentInfrared == nil && UserDefaults.standard.bool(forKey: "autoBackup")
-                if self.trigger.update(stats, enabled: enabled, running: self.running),
-                   let stats, let launch, Runtime.startTime(of: Runtime.activeApp) == launch {
-                    self.backup(after: stats, since: launch)
+                let enabled = UserDefaults.standard.bool(forKey: "autoBackup")
+                let blueReady = self.trigger.update(stats, enabled: enabled && !usingIR, running: self.running)
+                let irReady = self.irTrigger.update(self.infrared, enabled: enabled && usingIR, running: self.running)
+                if let launch, Runtime.startTime(of: Runtime.activeApp) == launch {
+                    if irReady, let ir = self.infrared { self.backup(after: .infrared(ir), since: launch) }
+                    else if blueReady, let stats { self.backup(after: .blue(stats), since: launch) }
                 }
             }
         }
     }
 
-    func backup(after scan: ScanStats? = nil, since launch: Date? = nil, attempt: Int = 0) {
+    func backup(after scan: PausedScan? = nil, since launch: Date? = nil, attempt: Int = 0) {
         let automatic = scan != nil
         guard !backingUp else {
-            if automatic && attempt < 3 { retry(scan, launch, attempt) }
+            if let scan, let launch, pending.store(scan, since:launch) { missedPause = true }
             return
         }
+        let generation = backupGeneration
         if automatic {
             guard UserDefaults.standard.bool(forKey: "autoBackup"),
                   launch != nil, session == launch, Runtime.startTime(of: Runtime.activeApp) == launch else {
@@ -180,32 +247,35 @@ final class ScanModel: ObservableObject {
         snapshots.async {
             do {
                 var window: ClosedRange<Date>?
+                var validate: (() -> Bool)?
                 if let scan, let launch {
-                    guard let fresh = ScanStats.recent(base: Runtime.base),
-                          fresh.identity == scan.identity, fresh.complete,
-                          (SpeckleStatus.recent(base: Runtime.base)?.timestamp ?? "") <= fresh.end else {
-                        throw HelperFailure("未确认本次暂停，已跳过。请在保存后手动备份。")
-                    }
-                    guard let range = fresh.backupWindow(base: Runtime.base, since: launch) else {
+                    guard let range = scan.window(base: Runtime.base, since: launch) else {
                         throw ProjectBackup.Failure.changed
                     }
                     window = range
+                    validate = {
+                        UserDefaults.standard.bool(forKey: "autoBackup") &&
+                        Runtime.startTime(of: Runtime.activeApp) == launch &&
+                        scan.window(base: Runtime.base, since: launch) == range
+                    }
                 }
                 let result = try ProjectBackup.snapshot(projects: Runtime.projects, support: Runtime.support,
-                                                        automatic: automatic, window: window)
+                    automatic: automatic, window: window, validatePause: validate)
                 DispatchQueue.main.async {
+                    defer { self.drainPendingPause() }
                     self.backingUp = false
                     self.backupFolder = ProjectBackup.root(in: Runtime.support)
                     self.hasBackups = true
-                    self.backupText = (result.created ? "已备份  " : "已有相同备份  ") + result.url.lastPathComponent
+                    self.backupText = (result.created ? "已备份并校验  " : "已核对相同备份  ") + result.url.lastPathComponent
                 }
             } catch {
                 DispatchQueue.main.async {
+                    defer { self.drainPendingPause() }
                     self.backingUp = false
-                    if automatic, attempt < 3, let reason = error as? ProjectBackup.Failure,
+                    if automatic, generation == self.backupGeneration, !self.pending.waiting, attempt < 3, let reason = error as? ProjectBackup.Failure,
                        [.busy, .changed, .empty].contains(reason) {
                         self.backupText = "尚未匹配到唯一且稳定的项目，稍后重试…"
-                        self.retry(scan, launch, attempt)
+                        self.retry(scan, launch, attempt, generation:generation)
                     } else {
                         self.backupFailed = true
                         self.backupText = (automatic ? "自动备份未完成。 " : "") + error.localizedDescription
@@ -215,23 +285,34 @@ final class ScanModel: ObservableObject {
         }
     }
 
-    private func retry(_ scan: ScanStats?, _ launch: Date?, _ attempt: Int) {
-        // Reserve the gap between attempts so reconnect cannot rotate logs mid-backup.
-        // A retry queued behind a different backup must not release its reservation.
-        let reserved = !backingUp
-        if reserved { backingUp = true }
+    private func drainPendingPause() {
+        guard !backingUp, let next = pending.take() else { return }
+        if backupFailed { missedPause = true }
+        backup(after:next.scan, since:next.launch)
+    }
+
+    private func retry(_ scan: PausedScan?, _ launch: Date?, _ attempt: Int, generation: Int) {
+        // Keep reconnect and manual jobs out of the retry gap.
+        backingUp = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            if reserved { self.backingUp = false }
+            self.backingUp = false
+            if self.pending.waiting || self.backupGeneration != generation {
+                self.missedPause = true
+                self.backupFailed = true
+                self.backupText = "暂停记录或备份设置已变化，已取消上次自动备份。"
+                self.drainPendingPause()
+                return
+            }
             self.backup(after: scan, since: launch, attempt: attempt + 1)
         }
     }
 
-    func makeWorkingCopy() {
+    func makeWorkingCopy(verifyOnly: Bool = false) {
         guard !backingUp else { return }
         let panel = NSOpenPanel()
-        panel.title = "从本机备份创建独立工作副本"
-        panel.message = "请选择含 project.bspr 的整个项目文件夹。副本会放在 Bambu Scan 的 D 盘，原始备份将保留。"
-        panel.prompt = "创建副本"
+        panel.title = verifyOnly ? "校验本机备份" : "从本机备份创建独立工作副本"
+        panel.message = verifyOnly ? "请选择含 project.bspr 的项目文件夹。只检查文件，不创建副本。" : "请选择含 project.bspr 的整个项目文件夹。副本会放在 Bambu Scan 的 D 盘，原始备份将保留。"
+        panel.prompt = verifyOnly ? "校验备份" : "创建副本"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -240,17 +321,34 @@ final class ScanModel: ObservableObject {
         guard panel.runModal() == .OK, let source = panel.url, !backingUp else { return }
         backingUp = true
         backupFailed = false
-        backupText = "正在导出独立工作副本…"
+        backupText = verifyOnly ? "正在逐文件校验备份…" : "正在校验并创建独立工作副本…"
         snapshots.async {
             do {
-                let copy = try ProjectBackup.workingCopy(project:source, exports:Runtime.exports)
+                if verifyOnly {
+                    let check = try ProjectBackup.verify(project: source)
+                    DispatchQueue.main.async {
+                        defer { self.drainPendingPause() }
+                        self.backingUp = false
+                        self.backupFailed = !check.verified
+                        let size = ByteCountFormatter.string(fromByteCount:check.bytes, countStyle:.file)
+                        let result = check.verified ? "SHA-256 校验通过" : "无原始校验单，仅确认文件可读"
+                        self.backupText = "\(result) · \(check.files) 个文件 · \(size)。请在 Bambu Scan 中验证能否打开。"
+                    }
+                    return
+                }
+                let restored = try ProjectBackup.restore(project: source, exports: Runtime.exports)
+                let copy = restored.url
                 DispatchQueue.main.async {
+                    defer { self.drainPendingPause() }
                     self.backingUp = false
-                    self.backupText = "已创建工作副本。请从 Bambu Scan 打开 D:\\\(copy.lastPathComponent)\\project.bspr"
+                    self.backupFailed = !restored.verification.verified
+                    let result = restored.verification.verified ? "校验通过" : "无原始校验单，无法核实原件"
+                    self.backupText = "\(result)。已创建工作副本，请从 Bambu Scan 打开 D:\\\(copy.lastPathComponent)\\project.bspr"
                     NSWorkspace.shared.activateFileViewerSelecting([copy])
                 }
             } catch {
                 DispatchQueue.main.async {
+                    defer { self.drainPendingPause() }
                     self.backingUp = false
                     self.backupFailed = true
                     self.backupText = error.localizedDescription
