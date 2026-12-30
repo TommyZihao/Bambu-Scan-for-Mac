@@ -47,7 +47,8 @@ enum Launcher {
                 let device = Device.inspect()
                 let now = Date()
                 let observation = LinkMonitor().observation(base: Runtime.base, since: launch, usbID: device.attachment, now: now)
-                let facts = LinkEvidence.read(base: Runtime.base, since: observation.since, now: now)
+                let facts = LinkEvidence.read(base: Runtime.base, since: observation.since, now: now,
+                    includeWirelessHistory: observation.state == .online && device.description == "未检测到有线 S1")
                 let hints = observation.state == .online ? Diagnostics.Hints()
                     : Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now)
                 guard launch == Runtime.startTime(of: Runtime.activeApp), device.attachment == Device.inspect().attachment else {
@@ -59,10 +60,10 @@ enum Launcher {
             if ["--infrared", "--ir-cadence", "--matching"].contains(args[1]) {
                 let launch = Runtime.startTime(of: Runtime.activeApp)
                 guard let ir = InfraredMonitor().recent(base: Runtime.base, since: launch) else {
-                    throw HelperFailure("暂无可核对的红外散斑或蓝光交叉混合跟踪记录。")
+                    throw HelperFailure("暂无可核对的红外散斑或蓝光混合跟踪记录。")
                 }
                 if args[1] == "--matching" { print(ir.matchingCSV, terminator:""); exit(0) }
-                guard !ir.combined else { throw HelperFailure("最近一段为蓝光交叉混合跟踪，请用 --matching。") }
+                guard !ir.combined else { throw HelperFailure("最近一段为蓝光混合跟踪，请用 --matching。") }
                 print(args[1] == "--ir-cadence" ? ir.cadenceCSV : ir.csv, terminator:"")
                 exit(0)
             }

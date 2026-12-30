@@ -5,7 +5,7 @@ import Foundation
 struct ScreenSync: Equatable, Sendable {
     let requests: Int
     var message: String {
-        "Mac 仍在采集，扫描仪又请求开始。屏幕可能未同步，请在 Mac 的 Bambu Scan 中暂停。"
+        "Mac 仍在采集，S1 又发来「开始」。如需暂停，请在电脑上点一次「暂停扫描」，不要反复按机身键。"
     }
 
     private static let clock: DateFormatter = {

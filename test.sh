@@ -77,6 +77,10 @@ swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}
 build/test-infrared
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScreenSync}.swift tests/ScreenSyncTests.swift -o build/test-screen
 build/test-screen
+sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+[[ -d "$sdk" ]] || sdk=$(xcrun --sdk macosx --show-sdk-path)
+swiftc -sdk "$sdk" -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScreenSync,ScanNotice}.swift tests/ScanNoticeTests.swift -o build/test-notice
+build/test-notice
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/ScanRoundsTests.swift -o build/test-rounds
 build/test-rounds
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused

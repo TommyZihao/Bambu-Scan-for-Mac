@@ -528,5 +528,63 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try check(stats(8000)?.priorRounds.map(\.start) == [done.start],
                   "ambiguous matching interval became confirmed history")
         print("PASS invalid pause records, late failure correction and ambiguous history exclusion")
+
+        func blue(_ ms: Int, _ lines: Int) -> String {
+            line(ms, "scan_mode 5, curr_regist_mode 4, light_source_mode 2, laser_line_mode \(lines),")
+        }
+        try write(mixedStart + stopping + stop + ack + blue(3550, 1), wine)
+        try write(allRows, plugin)
+        guard let cross = stats(3600) else { throw Failure(description: "line switch hid the preceding pause") }
+        try check(cross.paused && cross.combined && !cross.alternateLines && cross.hasPauseRecord &&
+                  cross.matchingCSV.contains("blue_cross,"), "next selection relabeled a completed scan")
+        try append(status(4000, 8, 6) + status(4500, 6, 7), wine)
+        try check(stats(4599) == nil, "a setting without current matching evidence qualified")
+        try append(match(4600, 4), plugin)
+        guard let hybrid = stats(4700) else { throw Failure(description: "missing hybrid continuation") }
+        try check(hybrid.combined && hybrid.alternateLines && hybrid.hasConfirmedLiveMatches &&
+                  !hybrid.canReuseBlueHistory, "hybrid readiness or ordinary infrared history flag")
+        try append(blue(8000, 2), wine)
+        try append(match(8200, 4, failure: true), plugin)
+        try check(stats(8300)?.hasConfirmedLiveMatches == true && stats(8300)?.start == hybrid.start,
+                  "a late change between verified hybrid line settings reset the run")
+        try append(blue(8500, 0) + point(8650, 51), wine)
+        try append(match(8700, 5), plugin)
+        let switched = stats(8800)
+        try check(switched?.hasConfirmedLiveMatches == true && switched?.alternateLines == true &&
+                  switched?.successes == 2 && switched?.failures == 1, "switching back lost hybrid evidence")
+        try append(pause(8900) + status(9000, 7, 8) + finished(9200), wine)
+        guard let final = stats(9400) else { throw Failure(description: "missing hybrid pause") }
+        try check(final == stats(9400, force: true) && final.hasPauseRecord && !final.complete &&
+                  !final.hasConfirmedLiveMatches && final.matchingCSV.contains("blue_hybrid,") &&
+                  window(final, now: 9400) == nil, "hybrid run was lost or approved for backup")
+        var switchedRounds = ScanRounds()
+        switchedRounds.observe(launch: launch, laser: nil, match: final)
+        try check(switchedRounds.rows.map(\.mode) == [.blueCross, .blueHybrid] &&
+                  switchedRounds.rows.map(\.label) == ["蓝光混合", "蓝光混合"] &&
+                  switchedRounds.rows.map(\.peak) == [42, 51] &&
+                  switchedRounds.csv.contains("blue_cross,") && switchedRounds.csv.contains("blue_hybrid,"),
+                  "short pause was missed or line changes produced spurious rounds")
+        var hybridTrigger = InfraredBackupTrigger()
+        try check(!hybridTrigger.update(hybrid, enabled: true, running: true) &&
+                  !hybridTrigger.update(final, enabled: true, running: true), "hybrid triggered backup")
+        try write(blue(900, 2) + status(1000, 6, 7), wine)
+        try write(rows, plugin)
+        try check(stats()?.hasConfirmedLiveMatches == true, "line setting 2 can also start a hybrid run")
+        try write(line(1700, "laser3d num(src) = 8, frame id = 2"), laser)
+        try check(stats() == nil, "hybrid overrode ordinary laser evidence")
+        try fm.removeItem(at: laser)
+        for other in [
+            blue(900, 3), blue(900, -1),
+            blue(900, 1).replacingOccurrences(of: "curr_regist_mode 4", with: "curr_regist_mode 3"),
+            blue(900, 2).replacingOccurrences(of: "curr_regist_mode 4,", with: ""),
+            blue(900, 2).replacingOccurrences(of: "curr_regist_mode 4,", with: "curr_regist_mode 4, curr_regist_mode 3,"),
+            blue(900, 1).replacingOccurrences(of: "scan_mode 5", with: "scan_mode 4")
+        ] {
+            try write(other + status(1000, 6, 7), wine)
+            try check(stats() == nil, "unsupported or ambiguous line setting was accepted")
+        }
+        try write(start + blue(1800, 1) + stopping + stop + ack, wine)
+        try check(stats() == nil && window(done) == nil, "infrared-to-hybrid mode conflict authorized a backup")
+        print("PASS hybrid line changes while paused and running, live diagnostics, export and backup veto")
     }
 }

@@ -12,8 +12,9 @@ struct LinkEvidence: Equatable, Sendable {
     var wirelessHandshake: Bool = false
 
     static func read(base: URL, since: Date?, now: Date = Date(),
+                     includeWirelessHistory: Bool = false,
                      afterRead: (() -> Void)? = nil) -> LinkEvidence {
-        guard let since, since <= now else { return Self() }
+        guard let since, since <= now, now.timeIntervalSince(since).isFinite else { return Self() }
         let file = base.appendingPathComponent("Logs/wine.log")
         guard file.path == file.resolvingSymlinksInPath().path else { return Self() }
         let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
@@ -21,13 +22,14 @@ struct LinkEvidence: Equatable, Sendable {
         defer { close(fd) }
         var before = stat()
         guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size > 0 else { return Self() }
-        return snapshot(fd, file: file, before: before, since: since, now: now, retry: true, afterRead: afterRead)
+        return snapshot(fd, file: file, before: before, since: since, now: now,
+                        history: includeWirelessHistory, retry: true, afterRead: afterRead)
     }
 
     private static func snapshot(_ fd: Int32, file: URL, before: stat, since: Date, now: Date,
-                                 retry: Bool, afterRead: (() -> Void)?) -> LinkEvidence {
+                                 history: Bool, retry: Bool, afterRead: (() -> Void)?) -> LinkEvidence {
         var after = stat()
-        let count = min(Int(before.st_size), 4 << 20)
+        let count = min(Int(before.st_size), (history ? 12 : 4) << 20)
         let offset = before.st_size - off_t(count)
         var data = Data(count: count)
         let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, offset) }
@@ -39,20 +41,36 @@ struct LinkEvidence: Equatable, Sendable {
         // the entire bounded tail once on the same descriptor. No previous
         // "online" result is carried across an append, rotation or disconnect.
         if retry && after.st_size > before.st_size {
-            return snapshot(fd, file: file, before: after, since: since, now: now, retry: false, afterRead: afterRead)
+            data = Data()
+            return snapshot(fd, file: file, before: after, since: since, now: now,
+                            history: history, retry: false, afterRead: afterRead)
         }
         guard before.st_size == after.st_size, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
               before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return Self() }
-        if offset > 0 {
-            guard let first = data.firstIndex(of: 10) else { return Self() }
-            data = data[(first + 1)...]
+        let boundary = max(0, count - (4 << 20))
+        var tail = data[boundary...]
+        if offset > 0 || boundary > 0 {
+            guard let first = tail.firstIndex(of: 10) else { return Self() }
+            tail = tail[(first + 1)...]
         }
-        return parse(data, since: since, now: now)
+        if history, boundary > 0,
+           let recovered = wirelessHistory(data, tail: tail, truncated: offset > 0, since: since, now: now) {
+            return recovered
+        }
+        return parse(tail, since: since, now: now)
     }
 
     private static let source = Data("[KernelDevice.cpp:".utf8)
     private static let statusMarker = Data("Device o".utf8)
     private static let reportMarker = Data("LogDeviceOnline".utf8)
+    private static let typeNine = Data("] Device online, online type is 9".utf8)
+    private static let toolbar = Data("[DeviceHomeSync] toolbar device status changed:".utf8)
+    private static let transition = Data("KernelDevice.cpp:OnDeivceSt".utf8)
+    private static let telemetry = Data("KernelDevice.cpp:LogDev".utf8)
+    private static let authority = Data("SlotDeviceStatusChange:".utf8)
+    private static let conflicts = ["online=false", "connected=false", "HandleConnectFailure:",
+                                    "PauseScanForDeviceDisconnect:"].map { Data($0.utf8) }
+    private static let infoHeader = #"^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\] \[info\] \[[0-9]+\] \["#
     private static let separator = String(repeating: "=", count: 72)
     private static let clock: DateFormatter = {
         let f = DateFormatter()
@@ -62,6 +80,74 @@ struct LinkEvidence: Equatable, Sendable {
         f.isLenient = false
         return f
     }()
+
+    private static func rowStart(_ data: Data, before offset: Int) -> Int? {
+        let prefix = data[..<offset].suffix(256)
+        if let newline = prefix.lastIndex(of: 10) { return newline + 1 }
+        return prefix.startIndex == data.startIndex ? data.startIndex : nil
+    }
+
+    // The only evidence allowed outside the regular window is one successful
+    // type-9 exchange corroborated by a *current* toolbar row. No old retry
+    // count, wired discovery or status crosses this boundary.
+    private static func wirelessHistory(_ data: Data, tail: Data, truncated: Bool,
+                                        since: Date, now: Date) -> Self? {
+        guard data.last == 10,
+              let live = tail.range(of: toolbar, options: .backwards),
+              let hit = data.range(of: typeNine, options: .backwards, in: data.startIndex..<live.lowerBound)
+        else { return nil }
+        guard let start = rowStart(data, before: hit.lowerBound), start < tail.startIndex,
+              !truncated || start > data.startIndex,
+              let discovery = String(data: data[start..<hit.lowerBound], encoding: .utf8),
+              discovery.range(of: infoHeader + #"KernelDevice\.cpp:OnDeivceStatus:[0-9]+\z"#,
+                              options: .regularExpression) != nil,
+              let rowStart = rowStart(tail, before: live.lowerBound),
+              let rowEnd = tail[live.upperBound...].prefix(4096).firstIndex(of: 10),
+              let header = String(data: data[rowStart..<live.lowerBound], encoding: .utf8),
+              header.range(of: infoHeader + #"SubWinTools\.cpp:SlotDeviceStatusChange:[0-9]+\] \z"#,
+                           options: .regularExpression) != nil,
+              let stamp = clock.date(from: String(header.dropFirst().prefix(23))),
+              stamp >= since, stamp <= now,
+              let body = String(data: data[live.upperBound..<rowEnd], encoding: .utf8)
+        else { return nil }
+        let fields = body.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard fields.filter({ $0.hasPrefix("online") }) == ["online=true"] else { return nil }
+        let evidence = parse(data[start..<rowStart], since: since, now: stamp)
+        guard evidence.wirelessHandshake, evidence.firmware == true, evidence.license == true,
+              evidence.blocked == false, evidence.failedAttempts == 0 else { return nil }
+
+        // A fresh handshake would need a fresh discovery. Ambiguous or partial
+        // connection transitions supersede this proof, even after a valid row.
+        let following = data[hit.upperBound...]
+        let later = data[(rowEnd + 1)...]
+        guard following.range(of: statusMarker) == nil,
+              data[start..<rowStart].range(of: toolbar) == nil,
+              later.range(of: authority) == nil,
+              !conflicts.contains(where: { following.range(of: $0) != nil }),
+              onlyProgress(later, after: stamp, now: now) else { return nil }
+        return evidence
+    }
+
+    private static func onlyProgress(_ bytes: Data, after stamp: Date, now: Date) -> Bool {
+        // Complete status updates continue during scans. Never confuse them
+        // with another discovery, a failed report or an interrupted transition.
+        for marker in [transition, telemetry] {
+            var index = bytes.startIndex, latest = stamp
+            while let found = bytes.range(of: marker, in: index..<bytes.endIndex) {
+                guard let start = rowStart(bytes, before: found.lowerBound),
+                      let end = bytes[found.upperBound...].prefix(1024).firstIndex(of: 10),
+                      let line = String(data: bytes[start..<end], encoding: .utf8),
+                      line.range(of: infoHeader + #"KernelDevice\.cpp:(OnDeivceStatus:[0-9]+\] [^\r\n]*(status: [^\r\n]+|business connected[^\r\n]*)|LogDeviceBattery:[0-9]+\] [^\r\n]+)\r?\z"#,
+                                 options: .regularExpression) != nil,
+                      line.range(of: #"(?i)fail|error|offline|disconnect|timeout"#, options: .regularExpression) == nil,
+                      let time = clock.date(from: String(line.dropFirst().prefix(23))),
+                      time >= latest, time <= now else { return false }
+                latest = time
+                index = found.upperBound
+            }
+        }
+        return true
+    }
 
     private static func parse(_ bytes: Data, since: Date, now: Date) -> Self {
         var result = Self(), cursor = bytes.startIndex

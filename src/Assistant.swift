@@ -225,7 +225,7 @@ struct Dashboard: View {
                 Text("1. 在 Bambu Scan 暂停并等写入结束，再点“备份最近项目”。")
                 Text("2. 点击“从备份恢复”，选择含 project.bspr 的项目文件夹。")
                 Text("3. 从 Bambu Scan 打开 D 盘中新建的 S1-Work 副本。保留备份原件。")
-                Text("自动备份需要明确的正常暂停记录。蓝光交叉混合跟踪、断连或日志不全时，请保存后手动备份。")
+                Text("自动备份需要明确的正常暂停记录。蓝光混合跟踪、断连或日志不全时，请保存后手动备份。")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
         } else {
@@ -426,7 +426,7 @@ struct Dashboard: View {
         }
         return VStack(alignment:.leading, spacing:10) {
             HStack {
-                Label((ir.combined ? "蓝光交叉 · " : "红外散斑 · ") + phase, systemImage:"viewfinder").font(.headline)
+                Label((ir.combined ? "蓝光混合 · " : "红外散斑 · ") + phase, systemImage:"viewfinder").font(.headline)
                 Text(String(ir.start.dropLast(4))).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 Button("备份最近项目") { model.backup() }

@@ -3,7 +3,13 @@ import Foundation
 /// A small in-memory comparison of pauses observed by the dashboard. Only
 /// numeric metrics and fixed labels leave this type, never project identities.
 struct ScanRounds: Equatable {
-    enum Mode: String { case laser, infrared, blueCross = "blue_cross" }
+    enum Mode: String {
+        case laser, infrared, blueCross = "blue_cross", blueHybrid = "blue_hybrid"
+
+        init(combined: Bool, alternateLines: Bool) {
+            self = combined ? (alternateLines ? .blueHybrid : .blueCross) : .infrared
+        }
+    }
     struct Row: Equatable {
         let start: String
         let mode: Mode
@@ -20,7 +26,7 @@ struct ScanRounds: Equatable {
             switch mode {
             case .laser: return "蓝光输入"
             case .infrared: return "红外匹配"
-            case .blueCross: return "交叉线匹配"
+            case .blueCross, .blueHybrid: return "蓝光混合"
             }
         }
         var unit: String { mode == .laser ? "帧/秒" : "次/秒" }
@@ -48,7 +54,8 @@ struct ScanRounds: Equatable {
             // confirmed, current-session summaries may fill those gaps.
             for old in m.priorRounds where old.start < m.start && old.start >= floor {
                 guard !rows.contains(where: { $0.start == old.start }) else { continue }
-                let past = Row(start:old.start, mode:old.combined ? .blueCross : .infrared, seconds:old.seconds,
+                let mode = Mode(combined: old.combined, alternateLines: old.alternateLines)
+                let past = Row(start:old.start, mode:mode, seconds:old.seconds,
                                rate:old.rate, failures:old.failures, peak:old.peak, interrupted:old.interrupted,
                                silent:old.silent, longGaps:old.longGaps, longestGapMS:old.longestGapMS,
                                peakFailures:old.peakFailures)
@@ -61,7 +68,8 @@ struct ScanRounds: Equatable {
                 rows.removeLast()
             }
             guard m.hasPauseRecord, m.successes >= 0 else { return }
-            row = Row(start:m.start, mode:m.combined ? .blueCross : .infrared, seconds:m.seconds,
+            let mode = Mode(combined: m.combined, alternateLines: m.alternateLines)
+            row = Row(start:m.start, mode:mode, seconds:m.seconds,
                       rate:m.rate, failures:m.failures, peak:m.pointPeak, interrupted:m.interrupted,
                       silent:m.interrupted ? m.silentSeconds : nil, longGaps:m.longGaps,
                       longestGapMS:m.longestGapMS, peakFailures:m.peakFailures)
@@ -105,7 +113,7 @@ extension InfraredStats {
     }
 
     var matchingCSV: String {
-        let mode = combined ? "blue_cross" : "infrared"
+        let mode = ScanRounds.Mode(combined: combined, alternateLines: alternateLines).rawValue
         let silent = silentSeconds.map { String($0) } ?? ""
         let extra = ["mode,offline_pause,seconds_without_result",
                      [mode, interrupted ? "1" : "0", silent].joined(separator:",")]

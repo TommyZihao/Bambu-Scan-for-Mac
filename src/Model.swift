@@ -26,6 +26,7 @@ final class ScanModel: ObservableObject {
     @Published private(set) var connection: ConnectionSnapshot?
     @Published private(set) var onlineAtPause = false
     @Published private(set) var screenSync: ScreenSync?
+    private let scanNotice = ScanNotice()
     private var recovery = WirelessRecovery()
     private let traffic = WirelessTraffic()
     private var journalGeneration = 0
@@ -114,6 +115,7 @@ final class ScanModel: ObservableObject {
         recovery = WirelessRecovery()
         onlineAtPause = false
         screenSync = nil
+        scanNotice.update(nil, start:nil)
         let sampler = traffic
         polling.async { sampler.reset() }
     }
@@ -166,7 +168,8 @@ final class ScanModel: ObservableObject {
             let link = observation.state
             // Keep the header consistent across tabs when the toolbar is online without USB.
             let needEvidence = details || (link == .online && device.attachment == nil)
-            let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
+            let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now,
+                includeWirelessHistory: link == .online && device.description == "未检测到有线 S1") : LinkEvidence()
             let receive: WirelessTraffic.State?
             if observeWireless && device.description == "未检测到有线 S1" &&
                 (recording || (link == .online && evidence.wirelessHandshake)) {
@@ -180,7 +183,7 @@ final class ScanModel: ObservableObject {
             let storage = StorageStatus(bytes: Runtime.free)
             let ir = irMonitor.recent(base: Runtime.base, since: launch, force: force)
             let blue = monitor.sample(base: Runtime.base, force: force, session: launch,
-                infraredStart: ir?.hasConfirmedLiveMatches == true ? ir?.start : nil, infraredMatch: ir?.end)
+                infraredStart: ir?.canReuseBlueHistory == true ? ir?.start : nil, infraredMatch: ir?.end)
             let stats = blue.stats
             let currentIR = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
             let sync = observeWireless && (link == .online || link == .unknown)
@@ -277,6 +280,7 @@ final class ScanModel: ObservableObject {
                     if self.journalGeneration == generation { snapshot.traffic = receive }
                     let advisory = scanning && !stalled && !self.waitingForHandshake ? sync : nil
                     if self.screenSync != advisory { self.screenSync = advisory }
+                    self.scanNotice.update(advisory, start:scanning ? currentIR?.start : nil)
                     snapshot.repeatedStart = advisory != nil
                 }
                 self.connection = needEvidence || snapshot.wirelessPhase != nil || snapshot.repeatedStart ? snapshot : nil

@@ -35,7 +35,7 @@ plutil -replace CFBundleIdentifier -string io.github.tommyzihao.s1scanhelper.wla
 plutil -replace CFBundleDisplayName -string "S1 扫描助手 无线实验" "$info"
 plutil -replace CFBundleName -string "S1 扫描助手 无线实验" "$info"
 plutil -replace CFBundleShortVersionString -string "1.5.0" "$info"
-plutil -replace CFBundleVersion -string "11" "$info"
+plutil -replace CFBundleVersion -string "12" "$info"
 "$here/host/build.sh" "$up" "$host" "$info"
 digest="$(codesign -dvvv "$host" 2>&1 | sed -n 's/^CDHash=//p')"
 [[ "$digest" =~ ^[0-9a-f]{40}$ ]]

@@ -9,7 +9,7 @@ enum InfraredState: String, Sendable {
 /// trigger, a project selection window, or a live scanner state.
 struct MatchingRound: Equatable, Sendable {
     let start: String
-    let combined: Bool
+    let combined, alternateLines: Bool
     let seconds: Double
     let rate: Double?
     let failures, peak: Int
@@ -33,8 +33,9 @@ struct InfraredStats: Equatable, Sendable {
     var canReuseBlueHistory: Bool { hasConfirmedLiveMatches && !combined }
     /// Only a successful, explicitly offline pause acknowledgement sets this.
     let interrupted: Bool
-    /// Speckle results in the distinct 5/2/0 mode are for display only.
-    let combined: Bool
+    /// Blue-light hybrid results are display-only. Keep the cross-only CSV
+    /// label only when no other verified line setting occurred in this run.
+    let combined, alternateLines: Bool
     /// Time since the last result of either kind. An interrupted pause freezes
     /// this at the first observed offline event or pause request.
     let silentSeconds: Double?
@@ -224,7 +225,8 @@ final class InfraredMonitor: @unchecked Sendable {
                              longestGapMS: timed ? m.longestGapMS : -1,
                              peakFailures: timed ? m.peakFailures : -1,
                              hasConfirmedLiveMatches: live && scan.confirmedActive && reliable && noLaser,
-                             interrupted: interrupted, combined: scan.combined, silentSeconds: silence,
+                             interrupted: interrupted, combined: scan.combined,
+                             alternateLines: scan.alternateLines, silentSeconds: silence,
                              pendingPauseSeconds: waitSeconds,
                              seconds: duration, rate: m.rate, recentRate: recent,
                              state: state, warning: warning, complete: evidence,
@@ -243,7 +245,7 @@ private struct IRLaser {
 private struct IRPause: Equatable {
     let start, request, exit, confirmed: Int
     let peak: Int
-    let combined, interrupted: Bool
+    let combined, alternateLines, interrupted: Bool
     let silenceEnd: Int?
 }
 
@@ -253,7 +255,10 @@ private struct IRScan {
     private(set) var prior: [IRPause] = []
     var peak = -1
     var pauseError = false
-    private enum Mode { case infrared, combined, other }
+    private enum Mode {
+        case infrared, cross, hybrid, other
+        var combined: Bool { self == .cross || self == .hybrid }
+    }
     private var mode = Mode.other
     private var activeMode = Mode.other
     private var lostAt: Int?
@@ -263,7 +268,8 @@ private struct IRScan {
         return lostAt ?? request
     }
     var infrared: Bool { activeMode == .infrared }
-    var combined: Bool { activeMode == .combined && confirmedMode }
+    var combined: Bool { activeMode.combined && confirmedMode }
+    var alternateLines: Bool { activeMode == .hybrid }
     private var modeAt: Int?
     private var confirmedMode = false
     private var invalid = false
@@ -299,12 +305,22 @@ private struct IRScan {
             let light = line.modeValue("light_source_mode ")
             let laser = line.modeValue("laser_line_mode ")
             if light == 0 && laser == -1 { mode = .infrared }
-            else if light == 2 && laser == 0 && line.modeValue("scan_mode ") == 5 { mode = .combined }
+            else if light == 2 && line.modeValue("scan_mode ") == 5 {
+                if laser == 0 { mode = .cross }
+                else if (laser == 1 || laser == 2) && line.modeValue("curr_regist_mode ") == 4 {
+                    mode = .hybrid
+                } else { mode = .other }
+            }
             else { mode = .other }
             modeAt = t
             if let begin, t >= begin {
                 let atStart = t - begin <= 3_000 && !invalid
-                if mode == .other || (activeMode != mode && (confirmedMode || !atStart)) {
+                // Line selection can change between pause and resume, or
+                // during one uninterrupted 7-state scan. Only a new start
+                // resets the run. Never relabel an already paused interval.
+                if confirmedMode && activeMode.combined && mode.combined {
+                    if exit == nil && !ended && mode == .hybrid { activeMode = .hybrid }
+                } else if mode == .other || (activeMode != mode && (confirmedMode || !atStart)) {
                     activeMode = .other
                     invalid = true
                 } else if atStart {
@@ -370,7 +386,8 @@ private struct IRScan {
             confirmed = t
             if confirmedMode && (infrared || combined) && (interrupted || (!invalid && request != nil)) {
                 pauseRecord = IRPause(start: begin, request: request ?? exit, exit: exit, confirmed: t,
-                                      peak: peak, combined: combined, interrupted: interrupted,
+                                      peak: peak, combined: combined, alternateLines: alternateLines,
+                                      interrupted: interrupted,
                                       silenceEnd: interrupted ? silenceEnd : nil)
             }
         } else if timeout { pauseError = true; pauseRecord = nil; invalid = true }
@@ -425,6 +442,7 @@ private struct IRMatchLog {
             guard m.orderedResults(through: span.exit), let last = m.last else { return nil }
             let silent = span.silenceEnd.flatMap { $0 >= last ? Double($0 - last) / 1000 : nil }
             return MatchingRound(start: clock.text(span.start), combined: span.combined,
+                                 alternateLines: span.alternateLines,
                                  seconds: Double(span.request - span.start) / 1000,
                                  rate: m.rate, failures: m.failures, peak: span.peak,
                                  interrupted: span.interrupted, silent: silent,
