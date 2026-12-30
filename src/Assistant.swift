@@ -48,7 +48,7 @@ struct Dashboard: View {
             return "本次设备检查有异常，请先在 Bambu Scan 核对设备提示。"
         }
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true {
-            return "S1 已通过无线连接握手。结束扫描并保存项目后，请在 Mac 的 Wi-Fi 菜单切回原来的网络。"
+            return "S1 已无线连接。扫描前请收起 Wi-Fi 菜单，并离开系统设置的 Wi-Fi 页面。保存后再切回原网络。"
         }
         if model.link != .online, model.connection?.error == .hotspot {
             return "热点连接曾报错。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单选中自己的 S1 热点，再等待设备上线。"
@@ -89,6 +89,12 @@ struct Dashboard: View {
             Picker("功能",selection:$page) {
                 ForEach(["总览", "连接", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
+            if model.wifiStatus == .repeated {
+                Label("附近网络列表反复更新。请收起 Wi-Fi 菜单，离开系统设置的 Wi-Fi 页面，保持热点连接。",
+                      systemImage:"wifi.exclamationmark")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }
             if model.ready, let warning = model.storage.warning {
                 Label(model.storage.label + " · " + warning, systemImage:"externaldrive.badge.exclamationmark")
                     .foregroundStyle(model.storage.level == .critical ? .red : .orange)
@@ -145,6 +151,7 @@ struct Dashboard: View {
         .background(LinearGradient(colors:[Color(red:0.065,green:0.16,blue:0.18),ink,Color(red:0.07,green:0.09,blue:0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
         .preferredColorScheme(.dark).tint(mint)
         .onAppear { model.start(profile: Profile(rawValue:choice), automatically: autoOpen) }
+        .onDisappear { model.dashboardClosed() }
         .onChange(of: page) { _, _ in
             model.selectConnection(page == "连接")
             model.selectQuality(page == "扫描质量")
@@ -285,6 +292,17 @@ struct Dashboard: View {
                 Grid(alignment:.leading, horizontalSpacing:22, verticalSpacing:9) {
                     GridRow { Text("Mac 识别").foregroundStyle(.secondary); Text(model.device) }
                     GridRow { Text("无线搜索").foregroundStyle(.secondary); Text(s.search) }
+                    if model.wifiStatus != .off {
+                        GridRow {
+                            Text("系统 Wi-Fi 列表").foregroundStyle(.secondary)
+                            switch model.wifiStatus {
+                            case .observing: Text("观察中，暂未发现反复更新")
+                            case .repeated: Text("近期反复更新，可能影响扫描流畅度").foregroundStyle(.orange)
+                            case .unavailable: Text("无法接收系统通知，请手动收起网络列表")
+                            case .off: EmptyView()
+                            }
+                        }
+                    }
                     GridRow {
                         Text("设备握手").foregroundStyle(.secondary)
                         Text(s.handshake + (s.evidence.failedAttempts > 0 ? " · 近期有 \(s.evidence.failedAttempts) 条失败记录" : ""))
@@ -293,7 +311,7 @@ struct Dashboard: View {
                 }.font(.body).fixedSize(horizontal:false,vertical:true)
                 Divider()
                 Text(linkAdvice).font(.callout)
-                Text("只读取近期日志。旧失败可能已恢复，未读到的检查项显示未知。实际连接方式请在 Bambu Scan 核对。")
+                Text("连接信息来自近期日志，旧失败可能已恢复。助手只观察系统 Wi-Fi 列表的更新时间，不主动搜网或读取网络名称。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             } else { ProgressView("正在读取本次连接状态…").controlSize(.small) }
         }
@@ -332,7 +350,7 @@ struct Dashboard: View {
         }
         Panel {
             Label("S1 热点测试准备",systemImage:"wifi").font(.headline)
-            Text("保存项目后，在设备空闲时拔掉 USB。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单加入 S1 热点，等待软件显示在线。期间可能无法上网，结束后请手动切回原网络。助手不会切换网络。")
+            Text("设备空闲时拔掉 USB。保持 Bambu Scan 打开，从菜单栏加入 S1 热点。收起网络列表并离开系统设置的 Wi-Fi 页面，等软件显示在线后再扫。期间可能无法上网，保存后请手动切回原网络。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
@@ -351,7 +369,7 @@ struct Dashboard: View {
                 Spacer()
                 Button("备份最近项目") { model.backup() }
                     .disabled(ir.isActive || model.busy || model.backingUp || !model.installed)
-                Button("导出统计…") { model.save(ir.csv, name:"S1-infrared.csv") }
+                Button("导出统计…") { model.save(ir.cadenceCSV, name:"S1-infrared.csv") }
             }
             HStack(spacing:10) {
                 stat("时长（秒）",String(format:"%.1f",ir.seconds))
@@ -360,6 +378,14 @@ struct Dashboard: View {
                 stat("成功次数 / 秒",ir.rate.map { String(format:"%.2f",$0) } ?? "—")
                 stat("点云峰值",value(ir.pointPeak))
             }
+            Divider()
+            HStack(spacing:10) {
+                stat("间隔超过 200 毫秒（次）",value(ir.longGaps))
+                stat("最长间隔（毫秒）",value(ir.longestGapMS))
+                stat("最多连续失败（次）",value(ir.peakFailures))
+            }
+            Text("间隔按主线程相邻匹配结果计算，包含失败。连续失败时仍在产生结果，可尝试移回已扫区域。两项都不能直接判断丢包。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if page == "扫描质量", let warning = ir.warning {
                 Label(warning, systemImage:"viewfinder.circle").font(.callout).foregroundStyle(.orange)
             }
@@ -491,7 +517,7 @@ struct Dashboard: View {
         }
         Panel {
             Label("无线连接",systemImage:"wifi").font(.headline)
-            Text("先保存项目，核对 macport 的定位和本地网络权限。若软件内连接失败，可从 Mac 的 Wi-Fi 菜单加入 S1 热点，再等软件上线。期间可能无法上网，结束后请手动切回原网络。")
+            Text("先保存项目，核对 macport 的定位和本地网络权限。从菜单栏加入 S1 热点后，请收起列表并离开系统设置的 Wi-Fi 页面。期间可能无法上网，结束后请手动切回原网络。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             Text("体检只反映检查时的状态，切换连接后请点“重新检查”。").font(.caption)
             Divider()

@@ -11,6 +11,10 @@ struct InfraredStats: Equatable, Sendable {
     let start, end: String
     let timestamp: String?
     let index, successes, failures, pointPeak: Int
+    /// Gaps between main-thread result messages, including failures. No
+    /// estimate of camera FPS or packet loss. A long gap is strictly > 200 ms.
+    let longGaps, longestGapMS, peakFailures: Int
+    let canReuseBlueHistory: Bool
     let seconds: Double
     let rate, recentRate: Double?
     let state: InfraredState
@@ -29,6 +33,14 @@ struct InfraredStats: Equatable, Sendable {
         let row = [state.rawValue, complete ? "1" : "0", String(seconds), count(successes),
                    count(failures), rate.map { String($0) } ?? "", count(pointPeak)]
         return header + "\n" + row.joined(separator: ",") + "\n"
+    }
+
+    /// Separate export so existing scripts can keep reading --infrared unchanged.
+    var cadenceCSV: String {
+        let values = [longGaps, longestGapMS, peakFailures].map { $0 < 0 ? "" : String($0) }
+        let extra = ["main_gaps_over_200_ms,longest_main_gap_ms,peak_consecutive_failures",
+                     values.joined(separator: ",")]
+        return zip(csv.split(separator:"\n"), extra).map { String($0) + "," + $1 + "\n" }.joined()
     }
 
     /// Recheck fresh source files before each backup, including delayed retries.
@@ -140,10 +152,18 @@ final class InfraredMonitor: @unchecked Sendable {
             ((laserRead && laser.complete) || laser.absent) &&
             wine.unchanged && matches.unchanged && laser.unchanged &&
             ScanStats.sessions(root: root).first == dir
+        let reliable = read && wine.complete && matches.complete &&
+            m.orderedResults(through: min(nowMS, scan.exit ?? nowMS))
         return InfraredStats(start: clock.text(start), end: clock.text(end),
                              timestamp: m.lastSuccess.map(clock.text), index: m.index,
                              successes: read ? m.successes : -1, failures: read ? m.failures : -1,
-                             pointPeak: scan.peak, seconds: duration, rate: rate, recentRate: recent,
+                             pointPeak: scan.peak,
+                             longGaps: reliable && m.longestGapMS >= 0 ? m.longGaps : -1,
+                             longestGapMS: reliable ? m.longestGapMS : -1,
+                             peakFailures: reliable ? m.peakFailures : -1,
+                             canReuseBlueHistory: live && scan.confirmedActive && reliable &&
+                                !laser.value.invalid && ((laserRead && laser.complete) || laser.absent),
+                             seconds: duration, rate: rate, recentRate: recent,
                              state: state, warning: warning, complete: evidence,
                              began: IRClock.date(start), confirmed: pause.map(IRClock.date),
                              session: dir.lastPathComponent)
@@ -166,6 +186,7 @@ private struct IRScan {
     private var invalid = false
     private var ended = false
     private var lastState = 0
+    var confirmedActive: Bool { confirmedMode && !invalid && state == .scanning }
     var state: InfraredState {
         if ended { return .ended }
         if confirmed != nil { return .paused }
@@ -252,6 +273,11 @@ private struct IRScan {
 private struct IRMatches {
     var firstSuccess, lastSuccess, last: Int?
     var index = -1, successes = 0, failures = 0
+    private(set) var longGaps = 0, longestGapMS = -1, peakFailures = -1
+    private var mainTime, mainImage: Int?
+    private var streak = 0
+    private var ambiguous = false
+    private var stalled = false
     private var invalid = false
     private var recent: [Int] = []
     private var previous: Int?
@@ -259,8 +285,8 @@ private struct IRMatches {
     mutating func consume(_ line: IRLine, clock: IRClock, start: Int) {
         guard line.has("match result=") else { return }
         guard let t = clock.time(line) else { invalid = true; return }
-        let good = line.has("save frame data with main thread, match result=true,") ||
-            line.has("save frame data with find back thread, match result=true,")
+        let recovery = line.has("save frame data with find back thread, match result=true,")
+        let good = recovery || line.has("save frame data with main thread, match result=true,")
         let bad = line.has("Don't save frame data , match result=false,")
         if t < start {
             if last != nil { invalid = true }
@@ -268,16 +294,32 @@ private struct IRMatches {
             return
         }
         guard good != bad, line.has("[plugin_match_speckle]"),
-              let n = line.matchIndex(failed: bad) else {
+              let (image, n) = line.matchFields(failed: bad) else {
             invalid = true
             return
         }
         if let last, t < last { invalid = true }
         last = max(t, last ?? t)
+        // Recovery can report a second result for an older image. It ends a
+        // failure streak, but cannot split a gap in the main thread's output.
+        streak = bad ? streak + 1 : 0
+        if !recovery {
+            if let mainTime, let mainImage {
+                let gap = t - mainTime
+                if gap <= 0 || image <= mainImage { ambiguous = true }
+                if gap > 200 { longGaps += 1 }
+                longestGapMS = max(longestGapMS, gap)
+            }
+            mainTime = t
+            mainImage = image
+            peakFailures = max(peakFailures, streak)
+        }
         if bad { failures += 1; return }
         // A resume may preserve the previous run's sequence or restart at zero.
         let expected = successes == 0 ? (previous ?? -1) + 1 : index + 1
-        if (n != expected && !(successes == 0 && n == 0)) || t - (lastSuccess ?? t) > 8_000 { invalid = true }
+        if n != expected && !(successes == 0 && n == 0) { invalid = true }
+        // A real stall rules out an automatic backup but remains measurable.
+        if t - (lastSuccess ?? t) > 8_000 { stalled = true }
         successes += 1
         index = n
         if firstSuccess == nil { firstSuccess = t }
@@ -286,8 +328,13 @@ private struct IRMatches {
         if recent.count > 512 { recent.removeFirst(256) }
     }
 
+    func orderedResults(through limit: Int) -> Bool {
+        guard !invalid, !ambiguous, let last, mainTime != nil else { return false }
+        return last <= limit
+    }
+
     func validInterval(start: Int, exit: Int?) -> Bool {
-        guard !invalid, let exit, let firstSuccess, let lastSuccess, let last else { return false }
+        guard !invalid, !stalled, let exit, let firstSuccess, let lastSuccess, let last else { return false }
         return firstSuccess - start <= 8_000 && last <= exit && exit - lastSuccess <= 8_000
     }
 
@@ -376,7 +423,7 @@ private struct IRLine {
     }
     func has(_ text: StaticString) -> Bool { after(text) != nil }
 
-    func matchIndex(failed: Bool) -> Int? {
+    func matchFields(failed: Bool) -> (image: Int, index: Int)? {
         guard let image = number("color_image_frame_id:"),
               let index = number("alg_success_frame_index:", signed: failed),
               let save = number("save_color_image_index:", signed: true),
@@ -384,7 +431,7 @@ private struct IRLine {
         let payload = " color_image_frame_id:\(image), alg_success_frame_index:\(index),save_color_image_index:\(save)"
         let end = bytes.last == 13 ? bytes.count - 1 : bytes.count
         guard start <= end, bytes[start..<end].elementsEqual(payload.utf8) else { return nil }
-        return index
+        return (image, index)
     }
 
     func number(_ key: StaticString, signed: Bool = false) -> Int? {

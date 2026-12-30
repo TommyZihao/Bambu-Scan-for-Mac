@@ -13,7 +13,7 @@ struct ConnectionSnapshot: Equatable {
         usb = device.hasPrefix("S1") ? .attached : device == "未检测到有线 S1" ? .missing : .unknown
         self.link = link
         let active = link != .idle
-        discovery = active ? hints.discovery : nil
+        discovery = active && link != .online ? hints.discovery : nil
         error = active && link != .online ? hints.error : nil
         var facts = active ? evidence : LinkEvidence()
         // A kernel handshake by itself never proves the toolbar is online.
@@ -28,6 +28,7 @@ struct ConnectionSnapshot: Equatable {
     }
 
     var search: String {
+        if link == .online { return "已在线，跳过搜索记录检查" }
         switch discovery {
         case .scanning: return "已返回网络列表，可能有缓存"
         case .unavailable: return "未返回可用网络"

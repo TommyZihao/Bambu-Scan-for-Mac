@@ -11,23 +11,37 @@ struct LinkEvidence: Equatable, Sendable {
     var discovered: Bool = false
     var wirelessHandshake: Bool = false
 
-    static func read(base: URL, since: Date?, now: Date = Date()) -> LinkEvidence {
+    static func read(base: URL, since: Date?, now: Date = Date(),
+                     afterRead: (() -> Void)? = nil) -> LinkEvidence {
         guard let since, since <= now else { return Self() }
         let file = base.appendingPathComponent("Logs/wine.log")
         guard file.path == file.resolvingSymlinksInPath().path else { return Self() }
         let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return Self() }
         defer { close(fd) }
-        var before = stat(), after = stat()
+        var before = stat()
         guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size > 0 else { return Self() }
+        return snapshot(fd, file: file, before: before, since: since, now: now, retry: true, afterRead: afterRead)
+    }
+
+    private static func snapshot(_ fd: Int32, file: URL, before: stat, since: Date, now: Date,
+                                 retry: Bool, afterRead: (() -> Void)?) -> LinkEvidence {
+        var after = stat()
         let count = min(Int(before.st_size), 4 << 20)
         let offset = before.st_size - off_t(count)
         var data = Data(count: count)
         let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, offset) }
+        afterRead?()
         guard n == count, file.path == file.resolvingSymlinksInPath().path,
               lstat(file.path, &after) == 0, after.st_mode & S_IFMT == S_IFREG,
-              before.st_dev == after.st_dev, before.st_ino == after.st_ino,
-              before.st_size == after.st_size, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_dev == after.st_dev, before.st_ino == after.st_ino else { return Self() }
+        // A battery or point-count line may land during the read. Re-read
+        // the entire bounded tail once on the same descriptor. No previous
+        // "online" result is carried across an append, rotation or disconnect.
+        if retry && after.st_size > before.st_size {
+            return snapshot(fd, file: file, before: after, since: since, now: now, retry: false, afterRead: afterRead)
+        }
+        guard before.st_size == after.st_size, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
               before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return Self() }
         if offset > 0 {
             guard let first = data.firstIndex(of: 10) else { return Self() }

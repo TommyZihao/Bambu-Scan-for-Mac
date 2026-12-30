@@ -27,6 +27,8 @@ enum Test {
         let lateDisconnect = ConnectionSnapshot(device:"S1", link:.offline, evidence:facts, hints:.init())
         precondition(offline.handshake.contains("离线") && lateDisconnect.handshake == "软件显示离线")
         precondition(online.evidence.license == true && online.error == nil)
+        precondition(online.discovery == nil && online.search.contains("跳过"))
+        precondition(offline.discovery == .found && !offline.search.contains("跳过"))
         precondition(snapshot(.idle).discovery == nil && snapshot(.idle).evidence == LinkEvidence())
         let unconfirmed = ConnectionSnapshot(device:"private", link:.online,
             evidence:LinkEvidence(firmware:true,license:true,blocked:true), hints:hints)

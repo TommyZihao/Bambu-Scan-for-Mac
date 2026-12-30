@@ -25,12 +25,13 @@ private func finished(_ ms: Int, _ state: Int = 8, error: Int = 0) -> String {
 private func point(_ ms: Int, _ n: Int) -> String {
     line(ms, "[SubWinScanInfoPanel.cpp:SlotUpdateScanPointCount:1704] [ScanPointCount] count=\(n)")
 }
-private func match(_ ms: Int, _ index: Int, failure: Bool = false, recovered: Bool = false) -> String {
+private func match(_ ms: Int, _ index: Int, failure: Bool = false, recovered: Bool = false,
+                   image: Int? = nil) -> String {
     let source = recovered ? "find back" : "main"
     let result = failure ? "Don't save frame data , match result=false," :
         "save frame data with \(source) thread, match result=true,"
     return "[42] [\(stamp(ms))] [plugin_match_speckle] [info] [plugin_match_speckle.cpp:123] " +
-        result + " color_image_frame_id:123, alg_success_frame_index:\(index),save_color_image_index:-1\r\n"
+        result + " color_image_frame_id:\(image ?? ms), alg_success_frame_index:\(index),save_color_image_index:-1\r\n"
 }
 
 private struct Failure: Error, CustomStringConvertible { let description: String }
@@ -64,6 +65,10 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         func window(_ s: InfraredStats, now: Int = 5000) -> ClosedRange<Date>? {
             s.backupWindow(base: root, since: launch, now: time(now))
         }
+        func cadence(_ s: InfraredStats?, _ gaps: Int, _ longest: Int, _ peak: Int, line: Int = #line) throws {
+            try check(s?.longGaps == gaps && s?.longestGapMS == longest && s?.peakFailures == peak,
+                      "main-thread intervals or failure streak", line: line)
+        }
         func write(_ text: String, _ file: URL) throws {
             try Data(text.utf8).write(to: file)
         }
@@ -86,13 +91,17 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try fm.createDirectory(at: session, withIntermediateDirectories: true)
         try write(start, wine)
         try check(stats()?.successes == -1 && stats()?.state == .scanning, "missing plugin must remain unknown")
+        try cadence(stats(), -1, -1, -1)
         try write("", plugin)
+        try cadence(stats(), -1, -1, -1)
         try check(stats(8999)?.warning == nil && stats(9000)?.warning != nil, "zero successes grace period")
         try check(stats()?.successes == 0 && stats()?.pointPeak == -1, "empty log or stale point")
         try check(stats()?.index == -1 && stats()?.end == stamp(1000), "unknown index or wrong endpoint")
         try append(rows, plugin)
         guard let active = stats(2500) else { throw Failure(description: "missing active scan") }
         try check(active.successes == 3 && active.failures == 1 && active.index == 2, "count messages, not indices")
+        try cadence(active, 2, 500, 1)
+        try check(active.canReuseBlueHistory, "fresh infrared input")
         try check(active.recentRate == 2 && active.rate == 2, "success message rate")
         try check(active.isActive && !active.complete && window(active) == nil, "active backup")
         try check(stats(10399)?.warning == nil && stats(10400)?.warning != nil, "stalled log without appends")
@@ -111,6 +120,8 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try check(done.paused && !done.isActive && done.complete && done == stats(force: true), "append vs cold read")
         try check(done.start == stamp(1000) && done.end == stamp(2800) && done.timestamp == stamp(2700), "local timestamps")
         try check(done.index == 3 && done.successes == 4 && done.failures == 2, "include in-flight final matches")
+        try cadence(done, 3, 500, 1)
+        try check(!done.canReuseBlueHistory && done.cadenceCSV.hasSuffix(",3,500,1\n"), "cadence export after pause")
         try check(done.pointPeak == 42 && done.seconds == 1.55, "peak or scan duration")
         guard let interval = window(done) else { throw Failure(description: "missing backup window") }
         try check(interval.lowerBound == time(1000) &&
@@ -120,9 +131,11 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try check(history?.state == .ended && history?.warning == nil && history?.complete == false, "offline scan")
         try check(monitor.recent(base: root, since: time(1500), now: time(5000)) == nil, "prelaunch record")
         let csv = done.csv
-        try check(csv.split(separator: "\n").count == 2 && csv.contains("paused,1,1.55,4,2,"), "CSV fields")
+        try check(csv.split(separator: "\n").count == 2 && csv.contains("paused,1,1.55,4,2,") &&
+                  csv.hasPrefix("state,interval_complete,seconds,success_messages,failure_messages,success_messages_per_second,peak_points\n") &&
+                  csv.split(separator: "\n").last?.split(separator: ",").count == 7, "CSV fields")
         for token in ["2032", "15:40", "plugin", "frame_id", "index", "42]", NSUserName() + "/"] {
-            try check(!csv.contains(token), "sensitive CSV field")
+            try check(!csv.contains(token) && !done.cadenceCSV.contains(token), "sensitive CSV field")
         }
         print("PASS pause acknowledgement, split writes, cold recheck, aggregate CSV and time boundaries")
 
@@ -139,12 +152,48 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try append(pause(4400) + status(4500, 7, 8) + finished(4600), wine)
         guard let resumed = stats() else { throw Failure(description: "missing resumed scan") }
         try check(resumed.complete && resumed.successes == 2 && resumed.index == 5, "continued index after resume")
+        try cadence(resumed, 0, 200, 0)
         try check(trigger.update(resumed, enabled: true, running: true), "new scan not observed while active")
         try check(!trigger.update(done, enabled: true, running: true), "stale fallback observation")
         try check(!trigger.update(resumed, enabled: true, running: false), "app exited")
         try append(status(4800, 8, 9), wine)
         try check(stats()?.state == .ended && window(resumed) == nil, "project departed paused state")
         print("PASS one-shot trigger, immediate resume, retained indices and departed project")
+
+        try write(start, wine)
+        try write(match(1100, 0, image: 10), plugin)
+        try cadence(stats(), -1, -1, 0)
+        try append(match(1300, 0, failure: true, image: 11), plugin)
+        try cadence(stats(), 0, 200, 1)
+        try append(match(1501, 0, failure: true, image: 14), plugin)
+        try cadence(stats(), 1, 201, 2)
+        try append(match(1701, 1, recovered: true, image: 11), plugin)
+        try cadence(stats(), 1, 201, 2)
+        let next = match(1901, 1, failure: true, image: 15)
+        try append(String(next.dropLast()), plugin)
+        try cadence(stats(), -1, -1, -1)
+        try append("\n", plugin)
+        try cadence(stats(), 2, 400, 2)
+        try append(match(2001, 1, failure: true, image: 16) + match(2051, 1, failure: true, image: 17), plugin)
+        try cadence(stats(), 2, 400, 3)
+        try check(stats() == stats(force: true), "failure streak or gap changed on cold read")
+        try write(match(1200, -1, failure: true) + match(1401, -1, failure: true), plugin)
+        try cadence(stats(), 1, 201, 2)
+        try write(match(1300, 0, recovered: true), plugin)
+        try cadence(stats(), -1, -1, -1)
+        for bad in [match(1100, 1, image: 11), match(1099, 1, image: 11),
+                    match(1600, 1, image: 10), match(1600, 0, failure: true, image: 9),
+                    match(1600, 2, image: 11), match(1600, 0, image: 11),
+                    match(1600, 1, image: 11) + "match result=false,\n"] {
+            try write(match(1100, 0, image: 10) + bad, plugin)
+            try cadence(stats(), -1, -1, -1)
+        }
+        try write(match(1100, 0) + match(10000, 1), plugin)
+        try cadence(stats(5000), -1, -1, -1)
+        try cadence(stats(10100), 1, 8900, 0)
+        try write(paused, wine)
+        try cadence(stats(10100), -1, -1, -1)
+        print("PASS main-thread gaps including failures, recovery, exact threshold, invalid order and split appends")
 
         try write(allRows, plugin)
         for broken in [
@@ -226,6 +275,7 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try fm.moveItem(at: moved, to: session)
         try write(String(repeating: ".", count: 16385) + "\n" + allRows, plugin)
         try check(stats()?.complete == false, "overlong record")
+        try cadence(stats(), -1, -1, -1)
         try write(allRows, plugin)
         try write(String(repeating: "filler\n", count: (4 << 20) / 7 + 2), laser)
         try check(stats()?.complete == false && window(done) == nil, "bounded tail used for backup")

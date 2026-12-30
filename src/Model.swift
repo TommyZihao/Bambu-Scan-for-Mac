@@ -22,6 +22,9 @@ final class ScanModel: ObservableObject {
     @Published private(set) var storage = StorageStatus(bytes: -1)
     @Published private(set) var flowWarning: String?
     @Published private(set) var connection: ConnectionSnapshot?
+    @Published private(set) var wifiStatus = WiFiActivity.Status.off
+    private let wifiObserver = WiFiObserver()
+    private var dashboardOpen = false
     @Published private(set) var journal = ConnectionJournal()
     @Published private(set) var retrySeconds = 0
     private var wantsConnection = false
@@ -67,6 +70,7 @@ final class ScanModel: ObservableObject {
     private var refreshing = false
 
     func start(profile: Profile?, automatically: Bool) {
+        dashboardOpen = true
         let shouldLaunch = !began && automatically && !CommandLine.arguments.contains("--dashboard")
             && !NSEvent.modifierFlags.contains(.option)
         began = true
@@ -82,7 +86,24 @@ final class ScanModel: ObservableObject {
 
     func selectConnection(_ selected: Bool) {
         wantsConnection = selected
+        updateWiFiStatus()
         if selected { refresh(full:false) }
+    }
+
+    private func updateWiFiStatus() {
+        let enabled = dashboardOpen && connection?.usb == .missing &&
+            (wantsConnection || (running && link == .online && connection?.evidence.wirelessHandshake == true))
+        let status = wifiObserver.update(enabled: enabled)
+        if status != wifiStatus { wifiStatus = status }
+    }
+
+    func dashboardClosed() {
+        dashboardOpen = false
+        stopWiFiObservation()
+    }
+
+    private func stopWiFiObservation() {
+        wifiStatus = wifiObserver.update(enabled: false)
     }
 
     func toggleJournal() {
@@ -105,6 +126,7 @@ final class ScanModel: ObservableObject {
         if session != launch {
             resetBackupTrigger()
             connection = nil
+            stopWiFiObservation()
             watch = InputWatch()
             link = launch == nil ? .idle : .waiting
         }
@@ -125,11 +147,15 @@ final class ScanModel: ObservableObject {
             // Keep the header consistent across tabs when the toolbar is online without USB.
             let needEvidence = details || (link == .online && device.attachment == nil)
             let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
-            let hints = details ? Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now) : Diagnostics.Hints()
+            let hints = details && link != .online
+                ? Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now) : Diagnostics.Hints()
             let storage = StorageStatus(bytes: Runtime.free)
-            let stats = monitor.recent(base: Runtime.base, force: force)
-            let speckle = SpeckleStatus.recent(base: Runtime.base)
             let ir = irMonitor.recent(base: Runtime.base, since: launch, force: force)
+            let blue = monitor.sample(base: Runtime.base, force: force, session: launch,
+                infraredStart: ir?.canReuseBlueHistory == true ? ir?.start : nil, infraredMatch: ir?.timestamp)
+            let stats = blue.stats
+            let currentIR = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
+            let speckle = currentIR == nil ? SpeckleStatus.recent(base: Runtime.base) : nil
             let live = LiveMetrics.sample()
             let previous = Runtime.support.appendingPathComponent("BambuScan Backups")
             let current = (try? FileManager.default.contentsOfDirectory(atPath: backup.path)) ?? []
@@ -150,6 +176,7 @@ final class ScanModel: ObservableObject {
                 guard Runtime.startTime(of: active) == launch, active?.processIdentifier == pid else {
                     self.link = self.running ? .waiting : .idle
                     self.connection = nil
+                    self.stopWiFiObservation()
                     self.history = PerformanceHistory()
                     self.live = .empty
                     self.refresh(full: full)
@@ -163,6 +190,7 @@ final class ScanModel: ObservableObject {
                 guard device.attachment == current.attachment else {
                     self.link = self.running ? .waiting : .idle
                     self.connection = nil
+                    self.stopWiFiObservation()
                     self.waitingForHandshake = self.running
                     self.refresh(full: full, launchAfterCheck: launchAfterCheck, launchAuto: launchAuto)
                     return
@@ -180,11 +208,12 @@ final class ScanModel: ObservableObject {
                 } else {
                     self.connection = nil
                 }
+                self.updateWiFiStatus()
                 self.storage = storage
                 let previouslyIR = self.showingInfrared
                 self.stats = stats
                 if self.speckle != speckle { self.speckle = speckle }
-                self.infrared = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
+                self.infrared = currentIR
                 let usingIR = self.showingInfrared
                 if previouslyIR != usingIR { self.history.resetInput() }
                 let finished = stats?.complete == true || stats?.paused == true
@@ -218,7 +247,7 @@ final class ScanModel: ObservableObject {
                     self.launch(launchAuto ? nil : target)
                 }
                 let enabled = UserDefaults.standard.bool(forKey: "autoBackup")
-                let blueReady = self.trigger.update(stats, enabled: enabled && !usingIR, running: self.running)
+                let blueReady = self.trigger.update(stats, enabled: enabled && !usingIR && !blue.historyOnly, running: self.running)
                 let irReady = self.irTrigger.update(self.infrared, enabled: enabled && usingIR, running: self.running)
                 if let launch, Runtime.startTime(of: Runtime.activeApp) == launch {
                     if irReady, let ir = self.infrared { self.backup(after: .infrared(ir), since: launch) }

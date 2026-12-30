@@ -102,6 +102,26 @@ import Foundation
                                   failedAttempts: 1, connected: true, discovered: true))
         precondition(read(ok + telemetry + offline + telemetry) == LinkEvidence(connected: false))
         precondition(read(ok + telemetry + header + "LogDev") == empty)
+        func concurrentAppend(_ line: String, repeatWrite: Bool = false) throws -> LinkEvidence {
+            try Data((wireless + ok).utf8).write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            var reads = 0
+            let result = LinkEvidence.read(base:base, since:when, now:when) {
+                reads += 1
+                if reads == 1 || repeatWrite { try! handle.write(contentsOf: Data(line.utf8)) }
+            }
+            precondition(reads == 2)
+            return result
+        }
+        let battery = header + "LogDeviceBattery:1000] unchanged\r\n"
+        let growing = try concurrentAppend(battery)
+        let unstable = try concurrentAppend(battery, repeatWrite: true)
+        let lost = try concurrentAppend(offline)
+        let partial = try concurrentAppend(String(offline.dropLast()))
+        precondition(growing == wifi && unstable == empty)
+        precondition(lost == LinkEvidence(connected:false) && partial == empty)
         let moved = logs.appendingPathComponent("original")
         try fm.moveItem(at: file, to: moved)
         try fm.createSymbolicLink(at: file, withDestinationURL: moved)
