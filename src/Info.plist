@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
 <key>CFBundleName</key><string>S1 扫描助手</string>
-<key>CFBundleDisplayName</key><string>S1 扫描助手 1.5 预览</string>
+<key>CFBundleDisplayName</key><string>S1 扫描助手</string>
 <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
-<key>CFBundleIdentifier</key><string>io.github.tommyzihao.s1scanhelper.preview</string>
+<key>CFBundleIdentifier</key><string>io.github.tommyzihao.s1scanhelper</string>
 <key>CFBundleExecutable</key><string>S1ScanHelper</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>S1.icns</string>
 <key>CFBundleShortVersionString</key><string>1.5.0</string>
-<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleVersion</key><string>14</string>
 <key>S1WirelessHostRequired</key><true/>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>NSHighResolutionCapable</key><true/>
