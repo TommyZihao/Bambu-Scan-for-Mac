@@ -86,21 +86,22 @@ def render(session, windows, launched, done):
 
 def _trace_files(session):
     paths = []
-    identities = set()
+    counts = {}
+    missing = False
     incomplete = False
     for path in sorted((session / "samples").glob("bridge-*.s1trace")):
         try:
             stat = path.lstat()
         except FileNotFoundError:
-            incomplete = True
+            missing = True
             continue
-        identities.add((stat.st_dev, stat.st_ino))
         size = stat.st_size
+        counts[stat.st_dev, stat.st_ino] = size // RECORD.size
         if size < RECORD.size or size % RECORD.size:
             incomplete = True
         if size >= RECORD.size:
             paths.append(path)
-    return paths, identities, incomplete
+    return paths, counts, incomplete, missing
 
 
 def _render(session, windows, launched, done, *, preview, allow_partial):
@@ -118,14 +119,18 @@ def _render(session, windows, launched, done, *, preview, allow_partial):
 
     # A trace may rotate or shrink mid-read. Retry once with fresh paths and
     # counters so records from a discarded snapshot cannot be counted twice.
-    expected = set()
+    expected = {}
+    lost_trace = False
     for _ in range(2):
-        paths, identities, incomplete = _trace_files(session)
-        # A rename preserves file identity. Losing a process makes the report partial.
-        incomplete |= not expected.issubset(identities)
+        paths, counts, incomplete, missing = _trace_files(session)
+        # Renames preserve identity, but in-place truncation does too.
+        # Keep the previous lower bound on complete records across retries.
+        lost_trace |= missing or any(counts.get(key, -1) < count
+                                    for key, count in expected.items())
+        incomplete |= lost_trace
         if not paths or (incomplete and not allow_partial):
             return
-        expected = identities
+        expected = counts
         timelines = [Timeline(w) for w in eligible]
         try:
             ingest_timelines(timelines, paths)

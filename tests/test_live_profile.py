@@ -307,6 +307,55 @@ class LiveTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob("scan-*")))
         self.assertNotIn((T, T+20*MS), done)
 
+    def test_retry_header_only_after_in_place_truncation_is_partial(self):
+        other = self.trace.with_name("bridge-2-test.s1trace")
+        other.write_bytes(self.trace.read_bytes())
+        other.chmod(0o600)
+        original = other.stat()
+        fstat = os.fstat
+        truncated = False
+
+        def shrink(fd):
+            nonlocal truncated
+            st = fstat(fd)
+            if not truncated and os.path.samestat(st, original):
+                truncated = True
+                # Keep the same file identity and a valid START header. The
+                # first size-bounded read is short, the second one succeeds.
+                os.truncate(other, pr.RECORD.size)
+            return st
+
+        done = set()
+        with patch.object(pr.os, "fstat", side_effect=shrink), contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertTrue(truncated)
+        self.assertFalse(list(self.root.glob("scan-*")))
+        partial, = self.root.glob("partial-*")
+        self.assertIn("记录不完整", (partial / "report.md").read_text())
+        self.assertNotIn((T, T+20*MS), done)
+
+    def test_retry_remembers_trace_lost_during_enumeration(self):
+        missing = self.trace.with_name("bridge-2-test.s1trace")
+        missing.write_bytes(self.trace.read_bytes())
+        missing.chmod(0o600)
+        replacement = self.trace.with_name("bridge-3-test.s1trace")
+        original = Path.lstat
+
+        def rotate(path, *args, **kwargs):
+            if path == missing:
+                missing.unlink()
+                self.trace.rename(replacement)
+            return original(path, *args, **kwargs)
+
+        done = set()
+        with patch.object(Path, "lstat", rotate), contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertTrue(replacement.exists())
+        self.assertFalse(list(self.root.glob("scan-*")))
+        partial, = self.root.glob("partial-*")
+        self.assertIn("记录不完整", (partial / "report.md").read_text())
+        self.assertNotIn((T, T+20*MS), done)
+
     def test_recover_after_short_read_but_surface_permanent_errors(self):
         done = set()
         with patch.object(pr, "records", side_effect=ValueError("Trace changed during read")) as reads:
