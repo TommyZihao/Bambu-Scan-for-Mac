@@ -38,9 +38,13 @@ private enum ReconnectTests {
         }
         check(!waiting(0, nil) && waiting(1) && waiting(6), "expected a bounded retry after attach")
         check(!waiting(7, device, true) && !waiting(8), "new failure hidden after a successful handshake")
-        check(waiting(9, 100) && !waiting(21, 100), "timeout for another device")
-        check(!waiting(22, 100, false, nil) && waiting(23, 100, false, instant(23)), "restart failed to refresh grace")
-        check(!waiting(20, 100, false, instant(23)), "clock change prolonged grace")
+        check(waiting(9, 100) && waiting(42, 100) && waiting(48.9, 100), "cold retry ended too early")
+        check(!waiting(49, 100) && !waiting(51, 100), "timeout restarted without a new attachment")
+        check(!waiting(52, 100, false, nil) && waiting(53, 100, false, instant(53)), "restart failed to refresh grace")
+        check(!waiting(50, 100, false, instant(53)), "clock change prolonged grace")
+        check(!waiting(54, nil) && waiting(55, 101) && waiting(88, 101), "reinsert did not receive a new grace period")
+        check(!waiting(89, 101, true) && !waiting(90, 101), "successful retry left a stale wait")
+        check(waiting(91, 102) && !waiting(131, 102), "replacement without an observed unplug")
         print("PASS USB handshake grace, success, restart and expiry")
 
         var plan = ReconnectPlan()
@@ -50,7 +54,8 @@ private enum ReconnectTests {
         check(plan.isArmed && plan.message?.contains("保存") == true, "missing normal exit prompt")
         check(!plan.step(1, session: launched) && !plan.step(2, session: launched), "running app ignored")
         check(!plan.step(3, idle: false) && plan.message?.contains("后台") == true, "processes still active")
-        check(!plan.step(4) && !plan.step(4), "same observation counted twice")
+        check(!plan.step(4) && !plan.step(4) && !plan.step(4.2) && !plan.step(4.9),
+              "rapid refreshes bypassed the consecutive idle requirement")
         check(plan.step(5), "two independent idle observations expected")
         check(!plan.isArmed && plan.message == nil, "consumed action still displayed")
         check(!plan.step(6) && !plan.step(7) && !plan.step(8, session: instant(6)), "unrequested retry")

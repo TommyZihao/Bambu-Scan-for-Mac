@@ -6,6 +6,12 @@ enum Launcher {
             done(HelperFailure("Bambu Scan 已运行。请先保存项目并退出，再切换配置。"))
             return
         }
+        // All launch paths share this veto, including the CLI and auto-open.
+        // Quitting the launcher does not guarantee the Wine prefix is free.
+        guard Diagnostics.idle() else {
+            done(HelperFailure("尚未确认旧的扫描进程已退出，请稍后刷新再启动。"))
+            return
+        }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false

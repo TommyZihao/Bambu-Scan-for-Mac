@@ -41,6 +41,17 @@ struct Dashboard: View {
     private var linkLabel: String {
         model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
     }
+    private var linkAdvice: String {
+        if model.wiredID != nil && model.running {
+            if model.waitingForHandshake {
+                return "USB 已接入，等待软件握手。助手会先等 \(Int(HandshakeGrace.duration)) 秒。"
+            }
+            if model.link == .unknown || model.link == .waiting {
+                return "尚未确认本次握手。请先核对 Bambu Scan 的设备状态。"
+            }
+        }
+        return Device.advice(status: model.device, link: model.link)
+    }
     private let update = Timer.publish(every:3,on:.main,in:.common).autoconnect()
     var body: some View {
         VStack(spacing:14) {
@@ -48,7 +59,7 @@ struct Dashboard: View {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
                     Text("S1 扫描助手").font(.system(size:23,weight:.bold))
-                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  社区版 1.2.0")
+                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  社区版 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -193,7 +204,7 @@ struct Dashboard: View {
             .foregroundStyle(.secondary).font(.callout).lineLimit(2)
         HStack {
             VStack(alignment:.leading,spacing:4) {
-                Text(Device.advice(status:model.device,link:model.link))
+                Text(linkAdvice)
                 Text(model.running ? (model.reconnect.isArmed || autoBackup ? "重连或自动备份需要助手保持运行，可最小化窗口。" : "退出助手后仍可扫描。更改配置下次启动生效。") : "首次启动需等待 Metal 编译完成。")
                     .foregroundStyle(.secondary)
             }
@@ -362,7 +373,7 @@ struct Dashboard: View {
             Text("体检只反映检查时的状态，切换连接后请点“重新检查”。").font(.caption)
             Divider()
             Label("红外散斑", systemImage:"viewfinder").font(.headline)
-            Text("红外模式曾在首帧匹配后意外退出。测试前请保存项目。新建项目可选「通用中型物体」，再确认光源为红外散斑（NIR）。")
+            Text("「均衡优化」包含实验性红外内存兼容。请先保存项目，选「红外散斑」并短扫暂停，确认正常后再长扫。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }

@@ -68,8 +68,9 @@ final class ScanModel: ObservableObject {
     func refresh(full: Bool = true, launchAfterCheck: Profile? = nil, launchAuto: Bool = false) {
         guard !refreshing, !busy else { return }
         refreshing = true
-        let launch = Runtime.activeApp?.launchDate
-        running = Runtime.isRunning
+        let app = Runtime.activeApp
+        let launch = Runtime.startTime(of: app), pid = app?.processIdentifier
+        running = app != nil
         if session != launch {
             resetBackupTrigger()
             link = launch == nil ? .idle : .waiting
@@ -82,7 +83,8 @@ final class ScanModel: ObservableObject {
             let mac = full ? S1Install.findMac() : nil
             let rosetta = full && Runtime.rosetta
             let recommended = full ? Diagnostics.recommended(mac: mac) : nil
-            let link = links.recent(base: Runtime.base, since: launch, force: force)
+            let device = Device.inspect()
+            let link = links.recent(base: Runtime.base, since: launch, usbID: device.attachment, force: force)
             let stats = monitor.recent(base: Runtime.base, force: force)
             let speckle = SpeckleStatus.recent(base: Runtime.base)
             let live = LiveMetrics.sample()
@@ -91,7 +93,6 @@ final class ScanModel: ObservableObject {
             let folder = current.contains(where: { !$0.hasPrefix(".") }) ? backup : previous
             let hasBackups = folder.resolvingSymlinksInPath().path == folder.path &&
                 FileManager.default.fileExists(atPath: folder.path)
-            let device = Device.inspect()
             let idle = verifyIdle && Diagnostics.idle()
             DispatchQueue.main.async {
                 self.refreshing = false
@@ -101,17 +102,27 @@ final class ScanModel: ObservableObject {
                     self.rosetta = rosetta
                     self.automaticProfile = recommended
                 }
-                self.device = device.description
-                self.wiredID = device.attachment
                 let active = Runtime.activeApp
                 self.running = active != nil
-                self.link = active?.launchDate == launch ? link : (self.running ? .waiting : .idle)
-                guard active?.launchDate == launch else {
+                guard Runtime.startTime(of: active) == launch, active?.processIdentifier == pid else {
+                    self.link = self.running ? .waiting : .idle
                     self.history = PerformanceHistory()
                     self.live = .empty
                     self.refresh(full: full)
                     return
                 }
+                // The peripheral can change while reading large logs. Never publish
+                // that snapshot or consume a queued relaunch for another device.
+                let current = Device.inspect()
+                self.device = current.description
+                self.wiredID = current.attachment
+                guard device.attachment == current.attachment else {
+                    self.link = self.running ? .waiting : .idle
+                    self.waitingForHandshake = self.running
+                    self.refresh(full: full, launchAfterCheck: launchAfterCheck, launchAuto: launchAuto)
+                    return
+                }
+                self.link = link
                 self.waitingForHandshake = self.grace.waiting(now: Date(), session: launch,
                     usbID: device.attachment, online: link == .online)
                 if self.waitingForHandshake { self.link = .waiting }
@@ -142,7 +153,7 @@ final class ScanModel: ObservableObject {
                 }
                 let enabled = self.recentInfrared == nil && UserDefaults.standard.bool(forKey: "autoBackup")
                 if self.trigger.update(stats, enabled: enabled, running: self.running),
-                   let stats, let launch, Runtime.activeApp?.launchDate == launch {
+                   let stats, let launch, Runtime.startTime(of: Runtime.activeApp) == launch {
                     self.backup(after: stats, since: launch)
                 }
             }
@@ -157,7 +168,7 @@ final class ScanModel: ObservableObject {
         }
         if automatic {
             guard UserDefaults.standard.bool(forKey: "autoBackup"),
-                  launch != nil, session == launch, Runtime.activeApp?.launchDate == launch else {
+                  launch != nil, session == launch, Runtime.startTime(of: Runtime.activeApp) == launch else {
                 backupFailed = true
                 backupText = "自动备份未完成。扫描会话已结束或自动备份已关闭，请检查项目并手动备份。"
                 return
@@ -297,7 +308,7 @@ final class ScanModel: ObservableObject {
             armedProfile = nil
             return
         }
-        guard let session, Runtime.activeApp?.launchDate == session,
+        guard let session, Runtime.startTime(of: Runtime.activeApp) == session,
               !busy, !checking, !backingUp, !waitingForHandshake, link != .online, let id = wiredID,
               Device.inspect().attachment == id else { refresh(); return }
         guard let profile = resolve(manual) else { return }
@@ -389,13 +400,14 @@ final class ScanModel: ObservableObject {
         checking = true
         diagnosticNote = ""
         if repair { busy = true; message = "正在准备独立运行副本…" }
+        let links = self.links
         inspections.async {
             let outcome: String
             if repair {
                 do { outcome = try Diagnostics.repair() }
                 catch { outcome = error.localizedDescription }
             } else { outcome = "" }
-            let result = Diagnostics.check()
+            let result = Diagnostics.check(links: links)
             DispatchQueue.main.async {
                 self.diagnostic = result
                 self.automaticProfile = result.recommended

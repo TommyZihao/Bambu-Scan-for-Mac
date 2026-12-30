@@ -2,6 +2,14 @@ import Foundation
 
 @main enum RuntimeTests {
     static func main() throws {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--signed-components"]) {
+            do { try testSignedComponents() }
+            catch {
+                FileHandle.standardError.write(Data("Signed fixture failed: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            return
+        }
         precondition(Profile.recommended(memory: 16) == .safe)
         precondition(Profile.recommended(memory: 31) == .safe)
         precondition(Profile.recommended(memory: 32) == .tuned)
@@ -11,7 +19,7 @@ import Foundation
         precondition(Runtime.environment(.safe,memory:48,path:root) == ["BAMBUSCAN_ASSUME_RAM_GB":"16"])
         precondition(Runtime.environment(.safe,memory:8,path:root) == ["BAMBUSCAN_ASSUME_RAM_GB":"8"])
         precondition(Runtime.environment(.tuned,memory:48,path:root) == [
-            "BAMBUSCAN_ASSUME_RAM_GB":"16", "BAMBUSCAN_WINE_ROOT":root.path])
+            "BAMBUSCAN_ASSUME_RAM_GB":"16", "BAMBUSCAN_WINE_ROOT":root.path, "S1_PHYSICAL_BUDGET":"1"])
         // Regression against macport 0.1.2's admission formula for a pair of 10 MiB units.
         let unit = 10 * (1 << 20) * 717
         precondition(unit * 2 < (48 << 30) / 3 && unit > (16 << 30) / 3)
@@ -105,6 +113,66 @@ import Foundation
         try testCopyLayout(in: scratch)
     }
 
+    /// The fixture bundle carries three different signed, inert libraries.
+    /// No loader or library is executed. Only the regular runtime verifier runs.
+    static func testSignedComponents() throws {
+        func require(_ ok: Bool, _ reason: String) throws {
+            if !ok { throw HelperFailure(reason) }
+        }
+        let fm = FileManager.default
+        let scratch = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: scratch) }
+        let source = scratch.appendingPathComponent("source")
+        let wine = scratch.appendingPathComponent("helper/version/wine")
+        let loader = source.appendingPathComponent("bin/wine")
+        let copy = wine.appendingPathComponent("bin/wine")
+        let parts = Runtime.components
+        try require(parts.count == 3 && Set(parts.map(\.hash)).count == 3, "missing or repeated fixture digest")
+        try Runtime.prepareParent(for: wine)
+        for file in [loader, copy, wine.appendingPathComponent(parts[0].path)] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try Data("synthetic loader".utf8).write(to: loader)
+        try fm.copyItem(at: loader, to: copy)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: copy.path)
+        for part in parts {
+            guard let payload = part.payload else { throw HelperFailure("missing \(part.name) resource") }
+            try require(payload.path == payload.resolvingSymlinksInPath().path, "redirected \(part.name) resource")
+            try require(try Runtime.checksum(payload) == part.hash, "bundle digest mismatch for \(part.name)")
+            try require(part.verified(payload), "unverified signed fixture: \(part.name)")
+            try fm.copyItem(at: payload, to: wine.appendingPathComponent(part.path))
+        }
+        for mode in [0o700, 0o755] {
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: wine.path)
+            try require(Runtime.verifiedBridge(in: wine), "rejected signed components with mode \(mode)")
+            try require(Runtime.copyState(wine, source: source) == .ready, "valid copy not ready")
+        }
+        try Data("other loader".utf8).write(to: loader)
+        try require(Runtime.copyState(wine, source: source) == .damaged, "wrong loader accepted")
+        try Data("synthetic loader".utf8).write(to: loader)
+        try require(Runtime.copyState(wine, source: source) == .ready, "restored loader rejected")
+        print("PASS signed component reuse and loader mismatch")
+
+        for i in parts.indices {
+            let expected = parts[i], other = parts[(i + 1) % parts.count]
+            let file = wine.appendingPathComponent(expected.path)
+            let saved = scratch.appendingPathComponent("saved.so")
+            try fm.moveItem(at: file, to: saved)
+            try require(Runtime.copyState(wine, source: source) == .damaged, "missing \(expected.name) accepted")
+            try fm.copyItem(at: wine.appendingPathComponent(other.path), to: file)
+            // The replacement passes signature verification under its own key.
+            // A verifier checking only presence or code signatures would miss it.
+            try require(other.verified(file) && !expected.verified(file), "unexpected identity for \(other.name)")
+            try require(!Runtime.verifiedBridge(in: wine), "swapped \(expected.name) verified")
+            try require(Runtime.copyState(wine, source: source) == .damaged, "swapped \(expected.name) accepted")
+            try fm.removeItem(at: file)
+            try fm.moveItem(at: saved, to: file)
+            try require(Runtime.copyState(wine, source: source) == .ready, "restored \(expected.name) rejected")
+            print("PASS missing, swapped and restored signed \(expected.name)")
+        }
+    }
+
     static func testCopyLayout(in scratch: URL) throws {
         let fm = FileManager.default
         let helper = scratch.appendingPathComponent("helper")
@@ -112,7 +180,15 @@ import Foundation
         let wine = version.appendingPathComponent("wine")
         let source = scratch.appendingPathComponent("source")
         let bin = wine.appendingPathComponent("bin/wine")
-        let lib = wine.appendingPathComponent(Runtime.bridgePath)
+        let libraries = Runtime.components.map { wine.appendingPathComponent($0.path) }
+        precondition(libraries.count == 3 && Set(libraries).count == 3)
+        let hashes = Runtime.components.map(\.sourceHash)
+        for i in hashes.indices {
+            var changed = hashes
+            changed[i] = String(repeating: "0", count: 64)
+            precondition(Runtime.copyKey(hashes) != Runtime.copyKey(changed))
+        }
+        let lib = libraries[0]
         let original = source.appendingPathComponent("bin/wine")
         func mode(_ url: URL, _ bits: Int) throws {
             try fm.setAttributes([.posixPermissions: bits], ofItemAtPath: url.path)
@@ -142,34 +218,39 @@ import Foundation
         try mode(bin, 0o755)
         // An unrelated Wine link must not invalidate the two checked paths.
         try fm.createSymbolicLink(at: wine.appendingPathComponent("unrelated"), withDestinationURL: source)
-        try fm.copyItem(at: Bundle.main.executableURL!, to: lib)
-        let fixtureHash = try Runtime.checksum(lib)
+        for file in libraries { try fm.copyItem(at: Bundle.main.executableURL!, to: file) }
         for permissions in [0o755, 0o700] {
             for folder in [helper, version, wine] { try mode(folder, permissions) }
             try Runtime.prepareParent(for: wine)
             precondition(Runtime.copyLayout(wine) == .complete)
-            // Standalone tests have no packaged digest. A test bundle can pin
-            // its own executable as the signed synthetic bridge for reuse.
-            let state = Runtime.copyState(wine, source: source)
-            precondition(state == (Runtime.bridgeHash == fixtureHash ? .ready : .damaged))
+            // This standalone executable has no pinned component digests.
+            precondition(Runtime.copyState(wine, source: source) == .damaged)
         }
         try Data("other loader".utf8).write(to: original)
         precondition(Runtime.copyState(wine, source: source) == .damaged)
         try Data("synthetic loader".utf8).write(to: original)
-        if Runtime.bridgeHash == fixtureHash { print("PASS signed fixture reuse and loader mismatch") }
         for folder in [helper, version, wine] {
             try mode(folder, 0o775)
             refuse()
             try mode(folder, 0o755)
         }
         for component in [helper, version, wine, bin.deletingLastPathComponent(), bin,
-                          wine.appendingPathComponent("lib/wine"), lib.deletingLastPathComponent(), lib] {
+                          wine.appendingPathComponent("lib/wine"), lib.deletingLastPathComponent()] + libraries {
             let saved = scratch.appendingPathComponent("saved")
             try fm.moveItem(at: component, to: saved)
             try fm.createSymbolicLink(at: component, withDestinationURL: saved)
             refuse() // identical bytes, different path type
             try fm.removeItem(at: component)
             try fm.moveItem(at: saved, to: component)
+        }
+        for file in libraries {
+            let saved = scratch.appendingPathComponent("isolated")
+            try fm.moveItem(at: file, to: saved)
+            precondition(Runtime.copyLayout(wine) == .incomplete)
+            try Data("different".utf8).write(to: file)
+            precondition(Runtime.copyState(wine, source: source) == .damaged)
+            try fm.removeItem(at: file)
+            try fm.moveItem(at: saved, to: file)
         }
         try fm.removeItem(at: lib)
         try fm.createSymbolicLink(at: lib, withDestinationURL: scratch.appendingPathComponent("does-not-exist"))

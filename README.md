@@ -4,9 +4,13 @@
 
 **拓竹 S1 三维扫描仪的 Mac 启动助手**。在 Apple 芯片 Mac 上准备兼容环境、启动 Bambu Scan、查看设备和运行负载，并在本机备份和恢复项目。
 
-[下载 1.2.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.2.0/S1-Scan-for-Mac-1.2.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.2.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
+[下载 1.3.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.3.0/S1-Scan-for-Mac-1.3.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.3.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
 
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
+
+**升级提示**　已安装 1.2.0 的用户请先保存项目并退出 Bambu Scan，替换助手后选择 **均衡优化** 启动一次。此配置会使用带有 USB 和红外兼容改动的新运行副本，无需重新导入 Windows 安装包。旧版的手动配置会保留。
+
+在有线 S1 和真实 Bambu Scan 上，用测试副本模拟快速重插，原版 USB 代码在 60 秒观察期内未恢复。补丁版 3 轮快速更换与 2 轮延时重连均恢复在线。模拟测试未拔出实体线缆，具体条件见[重连对照与红外实测](docs/TESTING.md)。
 
 ## 第一次使用
 
@@ -20,7 +24,7 @@
 
 ### 软件从哪里来
 
-此 DMG 包含助手、一个开源的 x86_64 桥接库、图标和许可说明。收件人自行下载以下依赖，需遵守各自许可。
+此 DMG 包含助手、三个开源的 x86_64 组件、图标、许可说明和 Wine 对应源码。收件人自行下载以下依赖，需遵守各自许可。
 
 | 依赖 | 下载来源 | SHA-256 |
 | --- | --- | --- |
@@ -35,10 +39,11 @@
 
 ## 连接 S1
 
-- **有线**　用支持 USB 3 的线缆直连。总览分别显示 Mac 检出的 USB 速率和 Bambu Scan 的握手状态。助手在首次发现这次连接时留出最多 12 秒，给软件自动重试。已握手后就能扫描。
+- **有线**　用支持 USB 3 的线缆直连。总览分别显示 Mac 检出的 USB 速率和 Bambu Scan 的握手状态。启动或重新插入时，助手会先等软件自动重试，最多 40 秒后提供手动恢复入口。软件仍可能继续初始化。以 Bambu Scan 首页显示在线为准。
+- **拔插后**　仅在设备空闲时拔线。均衡优化会先让旧设备退出，再向 Wine 报告新设备。助手在运行期间若发现 USB 登记号变化，会等待新的握手记录。体检出现 4295032886 时，软件已发现过设备，但握手曾失败，请先保持直连等待重试。仅有 USB 速率、日志缺失或提示等待更新时，请到 Bambu Scan 首页确认。打开助手之前发生的插拔无法完整追溯。
 - **持续未上线**　在总览点 **退出后自动重连**。先保存项目，等备份结束，再正常退出 Bambu Scan。助手最多等 5 分钟，连续两次确认旧进程退出后按所选配置启动一次。上线、拔线、换设备、手动重开或长时间暂停检测都会取消。助手不会替你退出软件。若只是要改扫描模式，直接在 Bambu Scan 操作即可。
 - **无线**　先保存项目，在 Bambu Scan 选择无线连接。按系统提示核对定位和本地网络权限。加入 S1 热点时 Mac 的 Wi-Fi 上网可能中断。可在助手的 **体检** 页查看最近的搜索结果。助手不会代为加入热点。无线实扫仍待验证。
-- **红外散斑（实验中）**　有线测试在临时计时版和 macport 原版设置下均出现过首帧成功匹配后意外退出。暂不建议用这套配置采集重要的红外项目。切换模式前请先保存项目。Bambu Scan 01.00.00.50 内置的「通用中型物体」预设推荐 NIR，默认参数为 16 帧/秒、点距 0.7 mm，实际参数请以扫描界面为准。切换光源可能同时改变帧率和点距。请完成、保存并手动备份，自动备份目前依赖蓝光日志。
+- **红外散斑（实验中）**　原设置曾在首帧匹配后意外退出。均衡优化加入了 [Wine 内存统计补丁](bridge/memory/README.md)，已在一台 M3 Max 上测试。请先保存其他项目，使用有线 S1、新建「通用中型物体」项目，确认红外散斑、16 帧/秒和 0.7 mm 点距。短扫、暂停并确认界面可操作后再长扫。请在 Bambu Scan 完成、保存并手动备份，自动备份目前依赖蓝光日志。
 - **体检和修复**　体检检查系统、安装版本、桥接库、独立运行副本和设备状态。可复制不含原始日志、序列号和网络名称的摘要。准备或修复只处理助手的独立 Wine 副本。修复会保留旧副本，已有同名旧副本时会停止。请在 Bambu Scan 保存并退出后操作。
 
 ## 启动配置
@@ -47,11 +52,13 @@
 
 打开 **打开助手时启动 Bambu Scan** 后，下次双击助手就会按所选配置启动。按住 Option 打开可临时跳过。若 Bambu Scan 已在运行，助手只显示状态。此开关默认关闭。
 
-| 配置 | Metal 首次编译 | GPU 请求排队 |
-| --- | --- | --- |
-| 均衡优化 | 限制大型任务并发 | 在独立 Wine 副本中使用公平锁，实验性 |
-| 稳健编译 | 限制大型任务并发 | 使用 macport 原版库 |
-| 原版设置 | 兼容层默认值 | 使用 macport 原版库 |
+| 配置 | Metal 首次编译 | GPU 请求排队 | USB 重连与红外内存兼容 |
+| --- | --- | --- | --- |
+| 均衡优化 | 限制大型任务并发 | 在独立 Wine 副本中使用公平锁 | 启用，两项均为实验性 |
+| 稳健编译 | 限制大型任务并发 | 使用 macport 原版库 | 沿用 macport 设置 |
+| 原版设置 | 兼容层默认值 | 使用 macport 原版库 | 沿用 macport 设置 |
+
+均衡优化单独校验 [USB 组件](bridge/usb/README.md)、内存组件和 GPU 桥接库。任一组件变化时使用新的独立目录，原版应用和用户项目前缀保持原位。内存改动仅调整此 Wine 环境向程序报告的统计量，按空闲与非活跃页合计的约 75% 估计可用内存，不另计主机交换空间。它不会修改系统交换设置，也无法防止所有内存不足或崩溃。
 
 前两档使用 macport 0.1.2 的编译预算参数，上限取 16 GiB 与实际内存的较小值，再由上游取三分之一作为任务调度预算。该参数只影响编译排队，不限制 Bambu Scan 可用内存。首次编译可能更慢，仍可能触发 Metal 服务重试。保留可用缓存，避免重复编译。
 
@@ -85,9 +92,11 @@
 
 助手从 IOKit 读取 S1 的 USB 接入状态，不主动占用设备或开启激光。统计只读本机普通日志，导出的 CSV 不含时间戳、账号、设备序列号或模型。助手不上传统计，也不包含 Windows 客户端、固件、用户数据或 Metal 缓存。兼容层和拓竹客户端有各自的网络行为。
 
-源码构建需要 Apple 命令行开发工具、macOS 26 或更新的 SDK 和 Python 3.9+。桥接库回归测试还需要 Rosetta 2。在 Apple 芯片 Mac 上进入仓库后执行以下命令。
+构建需 Apple 芯片 Mac、命令行开发工具、macOS 26 SDK、Python 3.9+ 和 Rosetta 2。编译 Wine 模块还需 Homebrew 的 LLVM、LLD、GNU Make、Bison，详见[构建与环境变量](bridge/memory/README.md)。可直接使用发布版磁盘映像中 `Wine-Source` 目录的归档，或按下列命令从 WineHQ 获取。编译前脚本会检查固定的 SHA-256。
 
 ```sh
+mkdir -p build
+curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-11.0.tar.xz
 ./test.sh
 ./package.sh
 ```
@@ -104,4 +113,4 @@ open "/Applications/S1 扫描助手.app" --args --dashboard  # 本次跳过自�
 "$helper" --speckle   # 最后可核对的红外匹配帧索引
 ```
 
-助手源码采用 [MIT 许可](LICENSE)。桥接代码保留[上游许可](bridge/LICENSE)与作者署名。各商标、第三方程序及固件的权利归各自权利人所有。
+助手源码采用 [MIT 许可](LICENSE)。桥接代码保留[上游许可](bridge/LICENSE)与作者署名。修改版 Wine 11.0 的 ntdll.so 适用 [LGPL 2.1 或更高版本](bridge/memory/COPYING.LIB)。DMG 根目录的 Wine-Source 文件夹含完整原始归档、补丁、构建脚本、测试和许可，请连同该目录一并分发。各商标、第三方程序及固件的权利归各自权利人所有。

@@ -1,1 +1,5 @@
 *.patch whitespace=-blank-at-eol
+# Preserve byte-identical Wine notices and unified-diff context.
+bridge/memory/LICENSE whitespace=-blank-at-eol
+bridge/memory/COPYING.LIB whitespace=-blank-at-eol
+bridge/memory/physical-budget.patch whitespace=-blank-at-eol,-blank-at-eof

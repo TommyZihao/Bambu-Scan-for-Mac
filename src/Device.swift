@@ -88,7 +88,7 @@ enum LinkState: String {
         record(in: data, since: nil) ?? .unknown
     }
 
-    fileprivate static func record(in data: Data, since launch: Date?) -> LinkState? {
+    fileprivate static func record(in data: Data, since launch: Date?, through now: Date? = nil) -> LinkState? {
         guard let end = data.lastIndex(of: 10),
               let match = data.range(of: marker, options: .backwards, in: data.startIndex..<end) else { return nil }
         if let launch {
@@ -99,6 +99,7 @@ enum LinkState: String {
                                            options: .regularExpression),
                   let stamp = clock.date(from: String(header[range].dropFirst().dropLast())) else { return .unknown }
             guard stamp >= launch else { return .waiting }
+            if let now, stamp > now { return .unknown }
         }
         let bytes = data[match.upperBound...].prefix(4096)
         guard let lf = bytes.firstIndex(of: 10) else { return .unknown }
@@ -121,8 +122,17 @@ final class LinkMonitor: @unchecked Sendable {
     private let overlap = 4096
     private let onRead: ((Int) -> Void)?
     private var empty: Checkpoint?
+    private var attachment: Attachment?
 
     init(onRead: ((Int) -> Void)? = nil) { self.onRead = onRead }
+
+    private struct Attachment {
+        let base: URL
+        let launch: Date
+        let id: UInt64?
+        let checked: Date
+        let since: Date
+    }
 
     private struct Checkpoint {
         let file: URL
@@ -151,10 +161,45 @@ final class LinkMonitor: @unchecked Sendable {
     func recent(base: URL, since launch: Date?, force: Bool = false) -> LinkState {
         lock.lock()
         defer { lock.unlock() }
-        return snapshot(base: base, since: launch, force: force, canRetry: true)
+        return snapshot(base: base, since: launch, through: Date(), force: force, canRetry: true)
     }
 
-    private func snapshot(base: URL, since launch: Date?, force: Bool, canRetry: Bool) -> LinkState {
+    /// Use the last USB observation as a lower bound, not the moment we notice
+    /// the change. A handshake can finish between polls. An old online event
+    /// must not follow a different USB attachment, even on manual refresh.
+    func recent(base: URL, since launch: Date?, usbID: UInt64?, now: Date = Date(),
+                force: Bool = false) -> LinkState {
+        observation(base: base, since: launch, usbID: usbID, now: now, force: force).state
+    }
+
+    // Return the same boundary with the state so a concurrent poll cannot
+    // accidentally associate an old connection error with a new attachment.
+    func observation(base: URL, since launch: Date?, usbID: UInt64?, now: Date = Date(),
+                     force: Bool = false) -> (state: LinkState, since: Date?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let launch else {
+            attachment = nil
+            empty = nil
+            return (.idle, nil)
+        }
+        guard now.timeIntervalSince(launch).isFinite, now >= launch else { return (.unknown, nil) }
+        var since = launch
+        if let previous = attachment, previous.base == base, previous.launch == launch {
+            guard now >= previous.checked else { return (.unknown, nil) }
+            since = previous.since
+            if previous.id != usbID {
+                // Equal timestamps can describe the row already read for the
+                // previous attachment. Require a strictly newer status record.
+                since = Date(timeIntervalSinceReferenceDate: previous.checked.timeIntervalSinceReferenceDate.nextUp)
+            }
+        }
+        attachment = Attachment(base: base, launch: launch, id: usbID, checked: now, since: since)
+        return (snapshot(base: base, since: since, through: now, force: force, canRetry: true), since)
+    }
+
+    private func snapshot(base: URL, since launch: Date?, through now: Date,
+                          force: Bool, canRetry: Bool) -> LinkState {
         let previous = force ? nil : empty
         empty = nil
         guard let launch else { return .idle }
@@ -208,7 +253,7 @@ final class LinkMonitor: @unchecked Sendable {
             data.append(fragment)
             // Reassemble split records, discarding partial lines at the search limit.
             let start = offset == 0 ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
-            result = LinkState.record(in: data[start...], since: launch)
+            result = LinkState.record(in: data[start...], since: launch, through: now)
             if result != nil { break }
             // Allow for the timestamp, marker and up to 4096 field bytes. A
             // damaged, overlong completed record must not expose an older "on".
@@ -227,7 +272,7 @@ final class LinkMonitor: @unchecked Sendable {
         if let result {
             if info.st_size == current.st_size { return result }
             guard canRetry else { return .unknown }
-            return snapshot(base: base, since: launch, force: true, canRetry: false)
+            return snapshot(base: base, since: launch, through: now, force: true, canRetry: false)
         }
         if let tail {
             empty = Checkpoint(file: file, launch: launch, info: info, fingerprint: tail, skips: skips)

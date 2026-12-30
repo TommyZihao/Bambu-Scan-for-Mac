@@ -18,7 +18,7 @@ enum Profile: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
     var label: String { ["均衡优化","稳健编译","原版设置"][rawValue] }
     var summary:String {
-        ["错开大型编译任务，启用 GPU 请求公平排队（实验性）","错开大型编译任务，保留原版 GPU 请求调度","不附加任何优化参数，使用原版兼容层"][rawValue]
+        ["USB 重连、红外内存兼容与 GPU 公平排队（实验性）","错开大型编译任务，保留原版 GPU 请求调度","不附加任何优化参数，使用原版兼容层"][rawValue]
     }
 }
 enum Runtime {
@@ -31,14 +31,60 @@ enum Runtime {
     static let fmSupport = support.appendingPathComponent("S1ScanHelper")
     static let metal = MTLCreateSystemDefaultDevice()
     static let ram = Int(ProcessInfo.processInfo.physicalMemory >> 30)
-    static let bridgePath = "lib/wine/x86_64-unix/cudart64_12.so"
-    static let originalDigest = "99caf1c3b50991bde7b99cea098ae2823e9719202aa7cf387c0db34984501dd7"
+    struct Component {
+        let name: String
+        let sourceHash: String
+        let hash: String
+        var path: String { "lib/wine/x86_64-unix/\(name).so" }
+        var payload: URL? { Bundle.main.url(forResource: name, withExtension: "so") }
+        init(_ name: String, _ key: String, _ sourceHash: String) {
+            self.name = name
+            self.sourceHash = sourceHash
+            self.hash = Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
+        }
+        func verified(_ file: URL?) -> Bool {
+            guard let file, hash.utf8.count == 64, real(file, type: S_IFREG),
+                  (try? checksum(file)) == hash else { return false }
+            return command("/usr/bin/codesign", ["--verify", "--strict", file.path])
+        }
+    }
+    static let components = [
+        Component("cudart64_12", "S1BridgeDigest", "99caf1c3b50991bde7b99cea098ae2823e9719202aa7cf387c0db34984501dd7"),
+        Component("wineusb", "S1USBDigest", "e0413e7a2453604fe26a22f7f700e14b3f0ac0aab3d0b70f0115500cd941cfa8"),
+        Component("ntdll", "S1MemoryDigest", "bedc9d0fd1182ed5cc302cef3fae4c943aa2f88602263d60faa7c5356c747d59")
+    ]
     static let appDigest = "99b983298a85a84d74a65d975ebfaf810dc5be1b6ab7a29f7007c69b4b72c8c1"
-    static let bridgeHash = Bundle.main.object(forInfoDictionaryKey: "S1BridgeDigest") as? String ?? ""
-    static var root: URL {fmSupport.appendingPathComponent("macport-0.1.2-" + String(bridgeHash.prefix(12))).appendingPathComponent("wine")}
+    // Changing even one component always stages a new sibling, never an in-place update.
+    static func copyKey(_ hashes: [String]) -> String {
+        SHA256.hash(data: Data(hashes.joined(separator: "/").utf8)).prefix(10)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    static let root = fmSupport.appendingPathComponent("macport-0.1.2-" + copyKey(components.map(\.hash)))
+        .appendingPathComponent("wine")
+    static func originalsMatch(_ source: URL) -> Bool {
+        components.allSatisfy {
+            let file = source.appendingPathComponent($0.path)
+            return real(file, type: S_IFREG) && (try? checksum(file)) == $0.sourceHash
+        }
+    }
     static var hasEXE: Bool {fm.fileExists(atPath: exe.path)}
     static var activeApp: NSRunningApplication? {NSRunningApplication.runningApplications(withBundleIdentifier:"io.github.bambus1.macport").first}
     static var isRunning: Bool {activeApp != nil}
+    // LaunchServices can return an app with no launchDate when its executable
+    // was invoked directly. Only trust a kernel start time for this live PID.
+    static func startTime(of app: NSRunningApplication?) -> Date? {
+        guard let app, !app.isTerminated else { return nil }
+        if let date = app.launchDate { return date }
+        let pid = app.processIdentifier
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_pid == UInt32(pid), info.pbi_uid == getuid(),
+              info.pbi_start_tvsec != 0, info.pbi_start_tvusec < 1_000_000,
+              !app.isTerminated else { return nil }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6)
+    }
     static func checksum(_ file: URL) throws -> String {
         let data = try Data(contentsOf:file,options:.mappedIfSafe)
         return SHA256.hash(data:data).map {String(format:"%02x",$0)}.joined()
@@ -90,10 +136,11 @@ enum Runtime {
         var complete = true
         // Check each ancestor so that a dangling symlink cannot look like a
         // missing, repairable component. Leave unrelated Wine links alone.
-        for path in ["bin", "lib", "lib/wine", "lib/wine/x86_64-unix", "bin/wine", bridgePath] {
+        let files = ["bin/wine"] + components.map(\.path)
+        for path in ["bin", "lib", "lib/wine", "lib/wine/x86_64-unix"] + files {
             let file = wine.appendingPathComponent(path)
             guard exists(file) else { complete = false; continue }
-            let type = path == "bin/wine" || path == bridgePath ? S_IFREG : S_IFDIR
+            let type = files.contains(path) ? S_IFREG : S_IFDIR
             guard real(file, type: type) else { return .unsafe }
         }
         return complete ? .complete : .incomplete
@@ -128,22 +175,18 @@ enum Runtime {
 
     static func verifiedBridge(in wine: URL) -> Bool {
         guard copyLayout(wine) == .complete else { return false }
-        let lib = wine.appendingPathComponent(bridgePath)
-        return !bridgeHash.isEmpty && fm.isExecutableFile(atPath:wine.appendingPathComponent("bin/wine").path)
-            && (try? checksum(lib)) == bridgeHash
-            && command("/usr/bin/codesign",["--verify","--strict",lib.path])
+        return fm.isExecutableFile(atPath: wine.appendingPathComponent("bin/wine").path)
+            && components.allSatisfy { $0.verified(wine.appendingPathComponent($0.path)) }
     }
     static func prepare(mac:URL,at destination:URL = root) throws {
         guard S1Install.verifiedMac(mac) else {throw HelperFailure("兼容层签名与 v0.1.2 不符。请核对来源与版本。")}
         let src = mac.appendingPathComponent("Contents/Resources/wine")
-        guard real(src.appendingPathComponent(bridgePath), type: S_IFREG),
-              real(src.appendingPathComponent("bin/wine"), type: S_IFREG),
-              try checksum(src.appendingPathComponent(bridgePath)) == originalDigest else {
+        guard originalsMatch(src), real(src.appendingPathComponent("bin/wine"), type: S_IFREG) else {
             throw HelperFailure("原版桥接组件不匹配，已停止准备。")
         }
-        guard let bridge = Bundle.main.url(forResource:"cudart64_12",withExtension:"so"),
-              real(bridge, type: S_IFREG), bridgeHash.utf8.count == 64,
-              try checksum(bridge) == bridgeHash else {throw HelperFailure("助手内置组件未通过校验。")}
+        guard components.allSatisfy({ $0.verified($0.payload) }) else {
+            throw HelperFailure("助手内置组件未通过校验。")
+        }
         let parent = destination.deletingLastPathComponent()
         switch copyState(destination, source: src) {
         case .ready: return
@@ -155,12 +198,14 @@ enum Runtime {
         defer {try? fm.removeItem(at:tmp)}
         // Only clone the trusted runtime. The Wine prefix is never copied or altered.
         try fm.copyItem(at:src,to:tmp)
-        let replace = tmp.appendingPathComponent(bridgePath)
-        guard replace.resolvingSymlinksInPath().standardizedFileURL.path == replace.standardizedFileURL.path,
-              try checksum(replace) == originalDigest else {throw HelperFailure("Wine 副本异常，未更改原件。")}
-        try fm.removeItem(at:replace)
-        try fm.copyItem(at:bridge,to:replace)
-        guard copyState(tmp, source: src) == .ready, try checksum(src.appendingPathComponent(bridgePath)) == originalDigest else {
+        guard originalsMatch(tmp) else { throw HelperFailure("Wine 副本异常，未更改原件。") }
+        for library in components {
+            guard let payload = library.payload else { throw HelperFailure("运行组件缺失。") }
+            let destination = tmp.appendingPathComponent(library.path)
+            try fm.removeItem(at: destination)
+            try fm.copyItem(at: payload, to: destination)
+        }
+        guard copyState(tmp, source: src) == .ready, originalsMatch(src) else {
             throw HelperFailure("组件验证失败，未启用均衡优化。")
         }
         guard copyLayout(destination) == .missing,
@@ -172,7 +217,10 @@ enum Runtime {
         var e = [String:String]()
         // v0.1.2 uses this solely to set the compile budget to a third of this amount.
         if profile != .original {e["BAMBUSCAN_ASSUME_RAM_GB"] = String(max(1,min(memory,16)))}
-        if profile == .tuned {e["BAMBUSCAN_WINE_ROOT"]=path.path}
+        if profile == .tuned {
+            e["BAMBUSCAN_WINE_ROOT"] = path.path
+            e["S1_PHYSICAL_BUDGET"] = "1"
+        }
         return e
     }
     static func checkLaunch(_ profile:Profile,mac:URL) throws -> [String:String] {

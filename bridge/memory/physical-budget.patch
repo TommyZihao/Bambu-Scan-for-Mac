@@ -1,0 +1,52 @@
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1,5 +1,6 @@
+ /*
+  * System information APIs
++ * Modified 2026-12-30 for S1 on macOS: optional physical memory reporting budget.
+  *
+  * Copyright 1996-1998 Marcus Meissner
+  *
+@@ -2415,6 +2416,10 @@
+ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
+ {
+     unsigned long long totalram = 0, freeram = 0, totalswap = 0, freeswap = 0;
++#ifdef __APPLE__
++    int physical_budget = 0;
++    const char *mode;
++#endif
+ 
+     memset( info, 0, sizeof(*info) );
+ 
+@@ -2532,7 +2537,20 @@
+ 
+             count = HOST_VM_INFO64_COUNT;
+             if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) == KERN_SUCCESS)
+-                freeram = (vm_stat.free_count + vm_stat.inactive_count) * (ULONGLONG)mac_page_size;
++            {
++                freeram = ((ULONGLONG)vm_stat.free_count + vm_stat.inactive_count) * mac_page_size;
++#ifdef __APPLE__
++                /* Opt-in physical-only guest budget for this Wine prefix.
++                 * Inactive pages may still be needed by the desktop. Reserve 25%
++                 * of the OS estimate and expose no additional swap capacity. */
++                mode = getenv("S1_PHYSICAL_BUDGET");
++                if (mode && !strcmp(mode, "1") && totalram && freeram <= totalram)
++                {
++                    freeram -= freeram / 4;
++                    physical_budget = 1;
++                }
++#endif
++            }
+ #endif
+             if (!totalram)
+             {
+@@ -2573,6 +2591,9 @@
+     }
+ #endif
+ 
++#ifdef __APPLE__
++    if (physical_budget) totalswap = freeswap = page_size;
++#endif
+     /* Titan Quest refuses to run if TotalPageFile <= TotalPhys */
+     if (!totalswap) totalswap = page_size;
+ 

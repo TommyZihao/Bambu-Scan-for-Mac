@@ -5,6 +5,17 @@ import Foundation
     private static let fm = FileManager.default
     static func main() throws {
         profiles()
+        func busy(_ path: String) -> Bool {
+            Diagnostics.runningComponent(path, prefix: "/helper/macport-",
+                system: "/apps/Bambu.app/Contents/", user: "/user/apps/Bambu.app/Contents/")
+        }
+        precondition(busy("/helper/macport-0.1.2-hash/wine/bin/wineserver"))
+        precondition(busy("/apps/Bambu.app/Contents/MacOS/BambuScanLauncher"))
+        precondition(busy("/user/apps/Bambu.app/Contents/Resources/wine/bin/wine"))
+        precondition(busy("/test/s1-session-42/wine/bin/wine"))
+        precondition(busy("/anything/bambuscan-engine"))
+        precondition(!busy("/other/wine/bin/wineserver") && !busy("/helper/other/bin/wine"))
+        print("PASS residual Wine, launcher and engine paths versus unrelated Wine")
         let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
         try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: scratch) }
@@ -67,6 +78,9 @@ import Foundation
         precondition(!wireless.summary.contains("TOKEN") && !wireless.summary.contains("bspr"))
         let failed = Diagnostics.report(env, busy: true, usb: "S1 · USB 480 Mbps", link: .offline, failed: true, version: nil)
         precondition(failed.summary.contains("2E01-0001-0005-0010") && failed.summary.contains("直连"))
+        let retry = Diagnostics.report(env, busy: true, usb: "S1 · USB 5 Gbps", link: .offline,
+                                       failed: true, version: nil, error: .handshake)
+        precondition(retry.summary.contains("4295032886") && !retry.summary.contains("2E01"))
         let waiting = Diagnostics.report(env, busy: true, usb: "未检测到有线 S1", link: .waiting, failed: true, version: nil)
         precondition(waiting.summary.contains("热点") && !waiting.summary.contains("直连"))
         for result in [Diagnostics.Discovery.unavailable, .noScanner, .scanning, .found] {
@@ -100,6 +114,14 @@ import Foundation
             try Data(text.utf8).write(to: file)
             precondition(Diagnostics.recentFailure(base: base, since: launch, now: now) == expected)
         }
+        let retry = stamp + "[KernelDevice.cpp:RunConnectDevice:2817] Failed to connect device PRIVATE, GetLastError(): 4295032886\n"
+        for (text, expected) in [(retry, true), (retry+recovered, false), (retry+hex, false),
+                                 (retry.replacingOccurrences(of: "2886", with: "28860"), false),
+                                 (stamp + "unrelated GetLastError(): 4295032886\n", false)] {
+            try Data(text.utf8).write(to: file)
+            let status = Diagnostics.recentHints(base: base, since: launch, now: now)
+            precondition((status.error == .handshake) == expected)
+        }
         let list = stamp + "[1224] [DeviceService.cpp:GetAllWifiList:2010] [WirelessDiscovery] GetAllWifiList total_wifi_count: 29, succeeded: true\r\n"
         let empty = stamp.replacingOccurrences(of: ".140", with: ".168") +
             "[36] [WirelessConnectFlowController.cpp:PopulateNearbyDevices:2427] [WirelessDiscovery] nearby page updated, input_count: 0, delivered_count: 0, dialog_visible: true\r\n"
@@ -122,6 +144,15 @@ import Foundation
         try Data((list + empty + error).utf8).write(to: file)
         let hints = Diagnostics.recentHints(base: base, since: launch, now: now)
         precondition(hints.failed && hints.discovery == .noScanner)
+        let monitor = LinkMonitor()
+        _ = monitor.recent(base: base, since: launch, usbID: 11, now: launch.addingTimeInterval(5))
+        let replug = monitor.observation(base: base, since: launch, usbID: 12, now: now, force: true)
+        let newHints = Diagnostics.recentHints(base: base, since: replug.since, now: now)
+        precondition(!newHints.failed && newHints.discovery == nil)
+        try Data(hex.replacingOccurrences(of: "00:02", with: "00:21").utf8).write(to: file)
+        precondition(Diagnostics.recentHints(base: base, since: replug.since, now: now).failed)
+        try Data((list + empty + error).utf8).write(to: file)
+        print("PASS attachment-specific wired failure and wireless hint expiry")
         precondition(Diagnostics.recentHints(base: base, since: launch.addingTimeInterval(4), now: now).discovery == nil)
         precondition(Diagnostics.recentHints(base: base, since: launch, now: launch.addingTimeInterval(150)).discovery == nil)
         print("PASS wireless discovery, no networks, missing scanner, pending handshake, recovery and privacy")

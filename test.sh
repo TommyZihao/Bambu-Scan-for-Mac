@@ -2,9 +2,44 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
+swiftc -swift-version 5 -O -warnings-as-errors src/{Device,Metrics,Runtime,Install}.swift tests/RuntimeTests.swift -o build/test-runtime
+# Exercise the real Bundle.main resource and digest lookup without Wine or a scanner.
+python3 -B - build/test-runtime <<'PY'
+import hashlib
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Keep the bundle under the checkout. macOS can spell the system temp
+# directory via /private/var or /var, which our strict path check rejects.
+with tempfile.TemporaryDirectory(dir="build") as temp:
+    app = Path(temp).resolve() / "Runtime fixture.app"
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    executable = contents / "MacOS" / "RuntimeTests"
+    resources.mkdir(parents=True)
+    executable.parent.mkdir()
+    shutil.copy(sys.argv[1], executable)
+    info = dict(CFBundleExecutable=executable.name, CFBundleIdentifier="local.s1.runtime-tests",
+                CFBundlePackageType="APPL", CFBundleVersion="1")
+    for key, name in (("S1BridgeDigest", "cudart64_12"), ("S1USBDigest", "wineusb"), ("S1MemoryDigest", "ntdll")):
+        library = resources / (name + ".so")
+        subprocess.run(["clang", "-arch", "x86_64", "-dynamiclib", "-install_name", library.name,
+                        "-x", "c", "-", "-o", library], check=True,
+                       input=f"int fixture_{name}(void) {{ return 0; }}\n", text=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", library], check=True)
+        info[key] = hashlib.sha256(library.read_bytes()).hexdigest()
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+    subprocess.run([executable, "--signed-components"], check=True)
+PY
+if [[ "${1:-}" == --signed-components ]]; then exit 0; fi
 swiftc -swift-version 5 -O -warnings-as-errors src/Metrics.swift tests/MetricsTests.swift -o build/test-metrics
 build/test-metrics
-swiftc -swift-version 5 -O -warnings-as-errors src/{Device,Metrics,Runtime,Install}.swift tests/RuntimeTests.swift -o build/test-runtime
 build/test-runtime
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor}.swift tests/ScanMonitorTests.swift -o build/test-monitor
 build/test-monitor
@@ -22,6 +57,9 @@ swiftc -swift-version 5 -O -warnings-as-errors src/{Device,Metrics,Runtime,Insta
 build/test-diagnostics
 swiftc -swift-version 5 -O -warnings-as-errors src/Reconnect.swift tests/ReconnectTests.swift -o build/test-reconnect
 build/test-reconnect
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device}.swift tests/DeviceTests.swift -o build/test-device
+build/test-device
+./bridge/usb/test.sh
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh

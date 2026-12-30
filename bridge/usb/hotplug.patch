@@ -1,0 +1,195 @@
+--- a/unixlib.c
++++ b/unixlib.c
+@@ -54,6 +54,7 @@
+     uint64_t id;
+     usb_dev_t dev;
+     CFRunLoopSourceRef src;
++    int busy; /* pin while an open/close temporarily drops lock */
+     int open_count;
+     int pending;
+     int niface;
+@@ -330,6 +331,7 @@
+ {
+     struct timespec deadline;
+ 
++    d->busy = 1;
+     abort_xfers(d, 1, 0);
+     clock_gettime(CLOCK_REALTIME, &deadline);
+     deadline.tv_sec += 2;
+@@ -341,6 +343,8 @@
+         d->src = NULL;
+     }
+     (*d->dev)->USBDeviceClose(d->dev);
++    d->busy = 0;
++    pthread_cond_broadcast(&state_cond);
+ }
+ 
+ /* ---- unix calls ---- */
+@@ -390,6 +394,65 @@
+     p->poll_due = now.tv_sec != last_poll.tv_sec; /* only the driver's single event thread calls this */
+     if (p->poll_due) last_poll = now;
+     return ST_SUCCESS;
++}
++
++/* Wine starts added PDOs before removing old ones in the same BusRelations
++ * update. An immediate replug has a new IOKit id but the same Windows link.
++ * Let the PE driver disable the old link and call BS_USB_RELEASE first.
++ * Keep no serials or descriptors. Access only under lock. */
++#define MAX_PORTS 8 /* wineusb.c */
++struct published_device {
++    uint64_t id;
++    time_t retire_until;
++};
++static struct published_device published[MAX_PORTS];
++static unsigned published_count;
++
++static int retiring(uint64_t id)
++{
++    for (unsigned i = 0; i < published_count; i++)
++        if (published[i].id == id) return published[i].retire_until != 0;
++    return 0;
++}
++
++static void acknowledge_removal(uint64_t id)
++{
++    for (unsigned i = 0; i < published_count; i++) {
++        if (published[i].id != id || !published[i].retire_until) continue;
++        published[i] = published[--published_count];
++        return;
++    }
++}
++
++static unsigned publish_snapshot(struct bs_usb_dev_info *out, unsigned count, time_t now)
++{
++    unsigned keep = 0, waiting = 0, visible = 0;
++    if (count > MAX_PORTS) count = MAX_PORTS;
++    for (unsigned i = 0; i < published_count; i++) {
++        struct published_device d = published[i];
++        if (d.retire_until && now >= d.retire_until) continue;
++        unsigned j = 0;
++        while (j < count && out[j].id != d.id) j++;
++        /* No release arrives when the PE driver could not create a PDO. */
++        if (j == count && !d.retire_until) d.retire_until = now + 5;
++        if (d.retire_until) waiting++;
++        published[keep++] = d;
++    }
++    if (waiting) {
++        /* Continue publishing existing siblings without disturbing their I/O. */
++        for (unsigned i = 0; i < count; i++)
++            for (unsigned j = 0; j < keep; j++)
++                if (!published[j].retire_until && published[j].id == out[i].id) {
++                    out[visible++] = out[i];
++                    break;
++                }
++    } else {
++        for (unsigned i = 0; i < count; i++)
++            published[i] = (struct published_device){ out[i].id, 0 };
++        keep = visible = count;
++    }
++    published_count = keep;
++    return visible;
+ }
+ 
+ static uint32_t bs_enumerate(void *args)
+@@ -400,10 +463,11 @@
+     io_service_t s;
+     uint64_t seen_ids[64];
+     size_t seen_count = 0;
++    struct timespec now;
+ 
+     p->count = 0;
+     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it))
+-        return ST_SUCCESS;
++        goto finish;
+     while ((s = IOIteratorNext(it))) {
+         long long vid = prop_or(s, CFSTR("idVendor"), -1), pid = prop_or(s, CFSTR("idProduct"), -1);
+         size_t i;
+@@ -412,7 +476,10 @@
+             if (supported_ids[i][0] == vid && supported_ids[i][1] == pid) break;
+         if (i < sizeof(supported_ids) / sizeof(supported_ids[0])) {
+             uint64_t id = 0;
+-            IORegistryEntryGetRegistryEntryID(s, &id);
++            if (IORegistryEntryGetRegistryEntryID(s, &id) || !id) {
++                IOObjectRelease(s);
++                continue; /* zero is reserved for the virtual hub */
++            }
+             if (seen_count < sizeof(seen_ids) / sizeof(seen_ids[0])) seen_ids[seen_count++] = id;
+             if (p->count < p->cap) {
+             struct bs_usb_dev_info *info = &out[p->count];
+@@ -462,15 +529,18 @@
+     }
+     IOObjectRelease(it);
+ 
+-    /* Reclaim idle cached device interfaces that are no longer present in IOKit. */
++finish:
+     pthread_mutex_lock(&lock);
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    p->count = publish_snapshot(out, p->count, now.tv_sec);
++    /* Reclaim idle cached device interfaces that are no longer present in IOKit. */
+     {
+         struct bs_dev **pp = &devices;
+         while (*pp) {
+             struct bs_dev *d = *pp;
+             size_t k = 0;
+             for (; k < seen_count; k++) if (seen_ids[k] == d->id) break;
+-            if (k == seen_count && !d->open_count && !d->pending) {
++            if (k == seen_count && !d->busy && !d->open_count && !d->pending) {
+                 *pp = d->next;
+                 (*d->dev)->Release(d->dev);
+                 free(d);
+@@ -523,10 +593,13 @@
+ 
+     pthread_mutex_lock(&lock);
+     wait_run_loop();
++    while ((d = find_dev(p->id)) && d->busy) pthread_cond_wait(&state_cond, &lock);
++    if (retiring(p->id)) { p->status = ST_DEVICE_NOT_CONNECTED; goto done; }
+     if (!(d = get_dev(p->id))) { p->status = ST_NO_SUCH_DEVICE; goto done; }
+     if (d->open_count) { d->open_count++; p->status = ST_SUCCESS; goto done; }
+ 
+     if ((kr = (*d->dev)->USBDeviceOpenSeize(d->dev)) != kIOReturnSuccess) { p->status = map_ior(kr); goto done; }
++    d->busy = 1;
+     /* macOS leaves vendor-class devices unconfigured; Windows would have selected configuration 1. */
+     (*d->dev)->GetConfiguration(d->dev, &cur);
+     if (!cur) (*d->dev)->SetConfiguration(d->dev, first_config_value(d->dev));
+@@ -535,6 +608,7 @@
+     if ((*d->dev)->CreateDeviceAsyncEventSource(d->dev, &d->src) == kIOReturnSuccess)
+         CFRunLoopAddSource(run_loop, d->src, kCFRunLoopDefaultMode);
+     /* interface nubs are published asynchronously after SetConfiguration */
++    if (!want_ifaces) want_ifaces = 1;
+     for (tries = 0; ; tries++) {
+         open_interfaces(d);
+         if (d->niface >= want_ifaces || tries == 40) break;
+@@ -542,7 +616,15 @@
+         pthread_mutex_unlock(&lock);
+         usleep(50000);
+         pthread_mutex_lock(&lock);
++        if (retiring(d->id)) break;
+     }
++    if (!d->niface) {
++        close_device(d);
++        p->status = ST_DEVICE_NOT_CONNECTED;
++        goto done;
++    }
++    d->busy = 0;
++    pthread_cond_broadcast(&state_cond);
+     d->open_count = 1;
+     p->status = ST_SUCCESS;
+ done:
+@@ -568,7 +650,8 @@
+     struct bs_dev *d, **pp;
+ 
+     pthread_mutex_lock(&lock);
+-    if ((d = find_dev(p->id))) {
++    while ((d = find_dev(p->id)) && d->busy) pthread_cond_wait(&state_cond, &lock);
++    if (d) {
+         if (d->open_count) {
+             d->open_count = 0;
+             close_device(d);
+@@ -580,6 +663,7 @@
+             free(d);
+         } /* else: leak rather than free under in-flight callbacks (only after a 2 s abort timeout) */
+     }
++    acknowledge_removal(p->id); /* PE already disabled the device link */
+     p->status = ST_SUCCESS;
+     pthread_mutex_unlock(&lock);
+     return ST_SUCCESS;

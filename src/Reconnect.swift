@@ -3,6 +3,8 @@ import Foundation
 /// Allow the built-in USB retry to finish before suggesting a separate launch.
 /// A previous success ends the grace period for that device/session.
 struct HandshakeGrace {
+    // Cold starts can take over 30 s including the built-in connection retries.
+    static let duration: TimeInterval = 40
     private var session: Date?
     private var usbID: UInt64?
     private var since: Date?
@@ -13,8 +15,8 @@ struct HandshakeGrace {
             self.usbID = usbID
             since = now
         }
-        guard session != nil, usbID != nil, !online, let since,
-              (0..<12).contains(now.timeIntervalSince(since)) else {
+        guard let session, session <= now, let usbID, usbID != 0, !online, let since,
+              (0..<Self.duration).contains(now.timeIntervalSince(since)) else {
             self.since = nil
             return false
         }
@@ -101,11 +103,13 @@ struct ReconnectPlan: Sendable {
                 } else {
                     message = "等待 Bambu Scan 的后台进程退出。"
                 }
-            } else if let firstIdle = pending.firstIdle, now > firstIdle {
+            } else if let firstIdle = pending.firstIdle, now.timeIntervalSince(firstIdle) >= 1 {
                 cancel()
                 return true
             } else {
-                pending.firstIdle = now
+                // Repeated manual refreshes must not turn one exit observation
+                // into two immediate checks or reset the entire quiet interval.
+                if pending.firstIdle == nil { pending.firstIdle = now }
                 message = "已检测到退出，正在再次确认可以重连。"
             }
             request = pending

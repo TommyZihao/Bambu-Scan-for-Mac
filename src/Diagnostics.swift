@@ -44,8 +44,13 @@ enum Diagnostics {
     enum Verification { case verified, missing, mismatch }
     typealias CopyState = Runtime.CopyState
     enum Discovery { case scanning, unavailable, noScanner, found }
+    enum ConnectionError: String {
+        case wired = "2E01-0001-0005-0010"
+        case handshake = "4295032886"
+    }
     struct Hints {
-        var failed = false
+        var error: ConnectionError?
+        var failed: Bool { error != nil }
         var discovery: Discovery?
     }
     struct Environment {
@@ -78,7 +83,7 @@ enum Diagnostics {
             guard approved else { return "版本或原件未通过校验，暂不启用优化。" }
             if memory < 32 { return "统一内存不足 32 GiB，优先控制编译并发。" }
             if profile == .safe { return "独立组件暂不可用，保留兼容层原有调度。" }
-            return "统一内存至少 32 GiB，匹配实验性公平排队配置。"
+            return "统一内存至少 32 GiB，可启用 USB 重连和红外内存兼容。"
         }
     }
 
@@ -90,23 +95,26 @@ enum Diagnostics {
         environment(mac: mac).profile
     }
 
-    static func check() -> DiagnosticReport {
+    static func check(links: LinkMonitor = LinkMonitor()) -> DiagnosticReport {
         let env = environment(mac: S1Install.findMac())
         let app = Runtime.activeApp
-        let launch = app?.launchDate
-        let link = LinkState.load(base: Runtime.base, since: launch)
-        let hints = link == .online ? Hints() : recentHints(base: Runtime.base, since: launch)
-        let usb = Device.status()
+        let launch = Runtime.startTime(of: app)
+        let device = Device.inspect()
+        let sample = links.observation(base: Runtime.base, since: launch, usbID: device.attachment, force: true)
+        let link = sample.state
+        let hints = link == .online ? Hints() : recentHints(base: Runtime.base, since: sample.since)
+        let usb = Device.inspect()
         let current = Runtime.activeApp
-        let same = app?.processIdentifier == current?.processIdentifier && launch == current?.launchDate
+        let same = app?.processIdentifier == current?.processIdentifier && launch == Runtime.startTime(of: current) && device.attachment == usb.attachment
         let state: LinkState = current == nil ? .idle : (same && launch != nil ? link : .waiting)
-        return report(env, busy: current != nil || !idle(), usb: usb, link: state,
+        return report(env, busy: current != nil || !idle(), usb: usb.description, link: state,
                       failed: same && hints.failed, version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-                      discovery: same ? hints.discovery : nil)
+                      discovery: same ? hints.discovery : nil, error: hints.error ?? .wired)
     }
 
     static func report(_ env: Environment, busy: Bool, usb: String, link: LinkState,
-                       failed: Bool, version: String?, discovery: Discovery? = nil) -> DiagnosticReport {
+                       failed: Bool, version: String?, discovery: Discovery? = nil,
+                       error: ConnectionError = .wired) -> DiagnosticReport {
         var items = [DiagnosticItem]()
         func add(_ id: String, _ title: String, _ level: DiagnosticLevel, _ detail: String, _ advice: String = "") {
             items.append(DiagnosticItem(id: id, title: title, detail: detail, advice: advice, level: level))
@@ -149,13 +157,13 @@ enum Diagnostics {
                 "请核对来源与版本。确认可信后可用原版设置。")
         }
         add("payload", "助手 \(build ?? "版本未知")", env.payload ? .ok : .warning,
-            env.payload ? "内置桥接库签名与摘要校验通过" : "内置桥接库校验未通过",
+            env.payload ? "USB、内存与 GPU 组件签名和摘要均通过" : "内置桥接库校验未通过",
             env.payload ? "" : "请重新获取可信的助手安装包。")
         let repairable = env.canStage && !busy
         let action = env.copy == .damaged ? "修复独立副本" : "准备独立副本"
         switch env.copy {
         case .ready:
-            add("copy", "独立 Wine 副本", .ok, "桥接库与 Wine 主程序校验通过",
+            add("copy", "独立 Wine 副本", .ok, "三个组件与 Wine 主程序校验通过",
                 env.reserved ? "上次修复的旧副本仍保留在 wine.previous。" : "")
         case .unsafe:
             add("copy", "独立 Wine 副本", .warning, "目录含链接或类型异常", "请先核对目录，助手不会替换。")
@@ -194,14 +202,16 @@ enum Diagnostics {
         let wireless = !wired && link == .online
         let failure = failed && link != .online && link != .idle
         let tip: String
-        if failure && wired { tip = "近期出现连接错误，可等待软件重试，核对供电和线缆。" }
+        if failure && wired && error == .handshake {
+            tip = "软件找到设备，握手曾失败。请保持直连，等待自动重试。"
+        } else if failure && wired { tip = "近期出现连接错误，可等待软件重试，核对供电和线缆。" }
         else if failure { tip = "连接曾失败。若用热点，请核对定位与本地网络权限，Wi-Fi 上网可能中断。" }
         else if link == .unknown { tip = "近期日志缺少完整状态，请在 Bambu Scan 中核对。" }
         else if wireless { tip = "已握手，可能使用无线连接。可在 Bambu Scan 核对。" }
         else if !wired && link != .idle { tip = "使用热点时请核对定位与本地网络权限，Wi-Fi 上网可能中断。" }
         else { tip = wired && !slow ? Device.advice(status: status, link: link) : "" }
         add("link", "软件握手", failure || link == .offline ? .warning : (link == .online ? .ok : .info),
-            failure ? "\(link.rawValue) · 2E01-0001-0005-0010" : link.rawValue, tip)
+            failure ? "\(link.rawValue) · \(error.rawValue)" : link.rawValue, tip)
         return DiagnosticReport(items: items, recommended: env.profile, reason: env.reason,
                                 canRepair: repairable, repairTitle: action)
     }
@@ -244,7 +254,7 @@ enum Diagnostics {
               let end = bytes.lastIndex(of: 10) else { return hints }
         let start = offset == 0 ? 0 : (bytes.firstIndex(of: 10) ?? end) + 1
         guard start < end else { return hints }
-        let markers = ["2E01-0001-0005-0010", "4295294992", "[DeviceHomeSync] toolbar device status changed:",
+        let markers = ["2E01-0001-0005-0010", "4295294992", "4295032886", "[DeviceHomeSync] toolbar device status changed:",
                        "[WirelessDiscovery] "].map { Data($0.utf8) }
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
@@ -287,7 +297,9 @@ enum Diagnostics {
                 }
             } else if matches(text, #"\bGetLastError\b[ ():=\t]+4295294992\b"#) ||
                 matches(text, #"(?i)(connect|error|failed).*\b2E01-0001-0005-0010\b"#) {
-                hints.failed = true
+                hints.error = .wired
+            } else if matches(text, #"(?i)\bfailed to connect device\b.*\bGetLastError\b[ ():=\t]+4295032886\b"#) {
+                hints.error = .handshake
             }
         }
         return hints
@@ -313,17 +325,13 @@ enum Diagnostics {
         if Runtime.exists(Runtime.exe) {
             env.exe = matchesDigest(Runtime.exe, Runtime.appDigest) ? .verified : .mismatch
         }
-        let digest = Runtime.bridgeHash
-        let validDigest = matches(digest, #"^[a-f0-9]{64}\z"#)
-        if validDigest, let bridge = Bundle.main.url(forResource: "cudart64_12", withExtension: "so") {
-            env.payload = matchesDigest(bridge, digest) &&
-                Runtime.command("/usr/bin/codesign", ["--verify", "--strict", bridge.path])
-        }
+        let validDigest = Runtime.components.allSatisfy { matches($0.hash, #"^[a-f0-9]{64}\z"#) }
+        env.payload = validDigest && Runtime.components.allSatisfy { $0.verified($0.payload) }
         guard let mac, Runtime.real(mac, type: S_IFDIR), S1Install.verifiedMac(mac) else { return env }
         env.mac = .verified
         let source = mac.appendingPathComponent("Contents/Resources/wine")
         let loader = source.appendingPathComponent("bin/wine")
-        env.original = matchesDigest(source.appendingPathComponent(Runtime.bridgePath), Runtime.originalDigest) &&
+        env.original = Runtime.originalsMatch(source) &&
             Runtime.real(loader, type: S_IFREG) && fm.isExecutableFile(atPath: loader.path)
         guard validDigest else { return env }
         env.copy = Runtime.copyState(Runtime.root, source: source)
@@ -331,6 +339,12 @@ enum Diagnostics {
             env.reserved = Runtime.exists(Runtime.root.deletingLastPathComponent().appendingPathComponent(previous))
         }
         return env
+    }
+
+    static func runningComponent(_ image: String, prefix: String, system: String, user: String) -> Bool {
+        image.hasPrefix(prefix) || image.hasPrefix(system) || image.hasPrefix(user) ||
+            (image.contains("/s1-session-") && image.contains("/wine/")) ||
+            image.hasSuffix("/Bambu Scan.exe") || image.hasSuffix("/bambuscan-engine")
     }
 
     // A terminated launcher may still have Wine children. Check this user's
@@ -352,9 +366,7 @@ enum Diagnostics {
             let n = proc_pidpath(pid, &bytes, UInt32(bytes.count))
             if n <= 0 { continue }
             let image = String(decoding: bytes.prefix(Int(n)), as: UTF8.self)
-            if image.hasPrefix(prefix) || image.hasPrefix(bundle) || image.hasPrefix(userBundle) ||
-                (image.contains("/s1-session-") && image.contains("/wine/")) ||
-                image.hasSuffix("/Bambu Scan.exe") || image.hasSuffix("/bambuscan-engine") { return false }
+            if runningComponent(image, prefix: prefix, system: bundle, user: userBundle) { return false }
         }
         return !Runtime.isRunning
     }
