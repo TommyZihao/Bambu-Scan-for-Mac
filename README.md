@@ -6,6 +6,8 @@
 
 [下载 1.3.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.3.0/S1-Scan-for-Mac-1.3.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.3.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
 
+> **[下载 1.4.0 预览 9 并查看安装步骤](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.4.0-preview9)**　遇到 S1 有线扫描中断，可试用新版的「均衡优化」。新版减少重复设备检查，增加停流提示、暂停核对和备份校验。已在一台 M3 Max 上测试，建议 USB 3 直连。两版共用 Bambu Scan 和项目目录，请勿同时运行。
+
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
 
 **升级提示**　已安装 1.2.0 的用户请先保存项目并退出 Bambu Scan，替换助手后选择 **均衡优化** 启动一次。此配置会使用带有 USB 和红外兼容改动的新运行副本，无需重新导入 Windows 安装包。旧版的手动配置会保留。
