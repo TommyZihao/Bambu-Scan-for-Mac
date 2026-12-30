@@ -1,0 +1,70 @@
+--- a/unixlib.c
++++ b/unixlib.c
+@@ -368,6 +368,8 @@
+     for (;;) CFRunLoopRun();
+     return ST_SUCCESS;
+ }
++
++static int same_open_device(void);
+ 
+ static uint32_t bs_wait(void *args)
+ {
+@@ -392,7 +394,10 @@
+ 
+     clock_gettime(CLOCK_MONOTONIC, &now);
+     p->poll_due = now.tv_sec != last_poll.tv_sec; /* only the driver's single event thread calls this */
+-    if (p->poll_due) last_poll = now;
++    if (p->poll_due) {
++        last_poll = now;
++        if (same_open_device()) p->poll_due = 0;
++    }
+     return ST_SUCCESS;
+ }
+ 
+@@ -408,6 +413,46 @@
+ static struct published_device published[MAX_PORTS];
+ static unsigned published_count;
+ 
++/* Wine's PE bus checks PDOs and delivers completed IRPs on one thread.
++ * Avoid entering its device-list mutex just to publish the same open S1
++ * again. Check macOS identities at the original cadence, outside lock.
++ * Leave initial discovery, multi-device setups and removal ACKs to PE. */
++static int same_open_device(void)
++{
++    uint64_t id = 0;
++    io_iterator_t it;
++    io_service_t s;
++    unsigned seen = 0;
++    int changed = 0;
++
++    pthread_mutex_lock(&lock);
++    if (published_count == 1 && !published[0].retire_until) {
++        struct bs_dev *d = find_dev(published[0].id);
++        if (d && d->open_count && !d->busy) id = d->id;
++    }
++    pthread_mutex_unlock(&lock);
++    if (!id || IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it))
++        return 0;
++
++    while ((s = IOIteratorNext(it))) {
++        uint64_t candidate = 0;
++        if (IORegistryEntryGetRegistryEntryID(s, &candidate) || !candidate) changed = 1;
++        else if (candidate == id) seen++;
++        else {
++            long long vid = prop_or(s, CFSTR("idVendor"), -1);
++            long long pid = prop_or(s, CFSTR("idProduct"), -1);
++            if (vid < 0 || pid < 0) changed = 1;
++            for (size_t i = 0; i < sizeof(supported_ids) / sizeof(supported_ids[0]); i++)
++                if (supported_ids[i][0] == vid && supported_ids[i][1] == pid) changed = 1;
++        }
++        IOObjectRelease(s);
++        if (changed) break;
++    }
++    int valid = !changed && seen == 1 && IOIteratorIsValid(it);
++    IOObjectRelease(it);
++    return valid;
++}
++
+ static int retiring(uint64_t id)
+ {
+     for (unsigned i = 0; i < published_count; i++)

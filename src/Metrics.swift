@@ -1,4 +1,18 @@
+import Darwin
 import Foundation
+
+/// Fixed-offset reads of a live, potentially rotating file. Never map a file
+/// that another process may truncate. The caller reuses one bounded buffer.
+func readLogBytes(_ fd: Int32, offset: Int, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    var pos = 0
+    while pos < bytes.count {
+        let n = pread(fd, bytes.baseAddress! + pos, bytes.count - pos, off_t(offset + pos))
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { return false }
+        pos += n
+    }
+    return true
+}
 
 /// Snapshot of one contiguous laser sequence. Times are local log timestamps.
 /// The rate describes reconstruction input, not aligned frames or display FPS.
@@ -20,10 +34,12 @@ struct ScanStats: Sendable {
     private(set) var observedFailures = -1
     private(set) var paused = false
     private(set) var interrupted = false
+    private(set) var pauseFailed = false
     private(set) var recentFPS: Double? = nil
     private(set) var trackingWarning: String? = nil
 
     var coverageAdvice: String? {
+        if pauseFailed { return "暂停操作报错或等待超时。本段不会自动备份，请先在 Bambu Scan 核对扫描与保存状态。" }
         if interrupted { return "设备断开时触发了暂停。请先核对点云并保存项目，助手不会自动备份这段扫描。" }
         guard paused, !complete, frames > 0, matchedMarkers < frames else { return nil }
         if matchedMarkers < 0 {
@@ -71,9 +87,11 @@ struct ScanStats: Sendable {
         let root = base.resolvingSymlinksInPath()
         for dir in sessions(root: root) {
             let laser = dir.appendingPathComponent("plugin_identify_reconstruct.log")
-            var begin = "", finish = ""
+            var begin = LogTime(), finish = LogTime()
             var first = 0, last = 0
-            var ids = [Int: (milliseconds: Int, text: String)]()
+            // Join in place. Avoid keeping a timestamp String, a second hash
+            // table and a duplicate-ID set for the entire laser interval.
+            var ids = [Int: LaserFrame]()
             var previousID: Int?
             let coverage = tail(laser, root: root, cap: 24 << 20) { line in
                 guard line.integer(after: "laser3d num(src) = ") != nil, let id = line.integer(after: "frame id = "),
@@ -87,12 +105,12 @@ struct ScanStats: Sendable {
                     if (id >= prev && !shuffled) || ids[id] != nil || first - ms > 1000 || ms > first + 100 { return false }
                 }
                 if previousID == nil || ms > last {
-                    finish = stamp.text
+                    finish = stamp
                     last = ms
                 }
-                if previousID == nil || ms <= first { begin = stamp.text; first = ms }
+                if previousID == nil || ms <= first { begin = stamp; first = ms }
                 previousID = id
-                ids[id] = stamp
+                ids[id] = LaserFrame(time: stamp)
                 return true
             }
             guard !ids.isEmpty else { continue }
@@ -101,6 +119,9 @@ struct ScanStats: Sendable {
             var resumed = 0
             var currentPause: Bool?
             var disconnectAt: Int?
+            var failureAt: Int?
+            var exitAt: Int?
+            var resumedWithoutFrames = false
             var transitionAt: Int?
             var previousTransition: Int?
             let wine = root.appendingPathComponent("Logs/wine.log")
@@ -110,6 +131,12 @@ struct ScanStats: Sendable {
                 if line.disconnectedPause, let ms = line.timestamp?.milliseconds,
                    ms >= first, ms <= last + 15_000 {
                     disconnectAt = ms
+                }
+                // The callback may arrive after the 7 -> 8 transition. It may
+                // also be written out of order, so use its own event time.
+                if line.failedPause, let ms = line.timestamp?.milliseconds,
+                   ms >= first, ms <= (exitAt ?? Int.max) {
+                    failureAt = max(failureAt ?? ms, ms)
                 }
                 guard transition || points else { return true }
                 let status = transition ? line.scanStatus : nil
@@ -131,12 +158,19 @@ struct ScanStats: Sendable {
                 if let status {
                     // Leaving an already paused session preserves its historical statistics.
                     // backupWindow still requires the current state to be paused.
+                    if status.from == 8 && status.to == 0 {
+                        exitAt = ms
+                        if let failure = failureAt, failure > ms { failureAt = nil }
+                    }
                     if !sawStatus && !(status.from == 8 && status.to == 0) {
                         sawStatus = true
                         stopped = status.from == 7 && status.to != 7 && ms >= last && ms <= last + 5_000
                     }
                     // A quick pause/resume can preserve sequential frame IDs.
-                    if status.to == 7 && status.from != 7 && ms <= last {
+                    if status.to == 7 && status.from != 7 {
+                        // A second pause with no new frame belongs to an empty
+                        // run. It cannot complete the preceding run a second time.
+                        if ms > last { resumedWithoutFrames = true; return false }
                         resumed = ms
                         return false
                     }
@@ -146,16 +180,14 @@ struct ScanStats: Sendable {
                 return true
             }
             if resumed > first {
-                ids = ids.filter { $0.value.milliseconds >= resumed }
-                guard let earliest = ids.values.min(by: { $0.milliseconds < $1.milliseconds }) else { continue }
-                first = earliest.milliseconds
-                begin = earliest.text
+                ids = ids.filter { $0.value.time.milliseconds >= resumed }
+                guard let earliest = ids.values.min(by: { $0.time.milliseconds < $1.time.milliseconds }) else { continue }
+                begin = earliest.time
+                first = begin.milliseconds
             }
             var high = -1, failed = 0, tailFailed = 0, observed = false
             let recentStart = last - 2_000
             var recentFailures = 0
-            var markers = [Int: Int]()
-            var duplicates = Set<Int>()
             let matches = dir.appendingPathComponent("plugin_match.log")
             let matchRead = tail(matches, root: root, cap: 32 << 20) { line in
                 let marker = line.integer(after: "mark_stitch num = ")
@@ -165,9 +197,9 @@ struct ScanStats: Sendable {
                 if ms > last + 600 { return true }
                 if let n = marker, let id = line.integer(after: "frame id = ") {
                     observed = true
-                    if ids[id] != nil {
+                    if let index = ids.index(forKey: id) {
                         high = max(high, n)
-                        if markers.updateValue(n, forKey: id) != nil { duplicates.insert(id) }
+                        ids.values[index].record(markers: n)
                     }
                 }
                 if missed {
@@ -180,19 +212,19 @@ struct ScanStats: Sendable {
                 return true
             }
             let duration = Double(last - first) / 1000
-            // An active writer may have appended a second copy of a result
-            // while another frame is still pending. Compare IDs, not counts.
-            for id in duplicates { markers[id] = nil }
-            let alignedLogs = matchRead && markers.count == ids.count && failed <= ids.count
             // Only a documented disconnect allows a delayed pause in the UI.
             // Such a pause must never qualify for automatic backup.
+            let pauseFailed = !resumedWithoutFrames && (failureAt ?? -1) >= max(first, resumed)
             let disconnected = (disconnectAt ?? -1) >= max(first, resumed)
-            let paused = coverage && pointRead && currentPause == true && (previousTransition ?? first) <= first &&
+            let paused = !resumedWithoutFrames && !pauseFailed && coverage && pointRead &&
+                currentPause == true && (previousTransition ?? first) <= first &&
                 (disconnected || (transitionAt ?? Int.max) <= last + 5_000)
-            let interrupted = (stopped || paused) && disconnected
-            var recentFirst = last, recentFrames = 0, recentZero = 0, zero = 0
-            for (id, stamp) in ids {
-                let count = markers[id]
+            let interrupted = !resumedWithoutFrames && (stopped || paused) && disconnected
+            var recentFirst = last, recentFrames = 0, recentZero = 0, zero = 0, aligned = 0
+            for frame in ids.values {
+                let count = frame.markers
+                let stamp = frame.time
+                if count != nil { aligned += 1 }
                 if count == 0 { zero += 1 }
                 if stamp.milliseconds >= recentStart {
                     recentFirst = min(recentFirst, stamp.milliseconds)
@@ -201,6 +233,7 @@ struct ScanStats: Sendable {
                 }
                 observe?(.frame(offsetMS: stamp.milliseconds - first, markers: count))
             }
+            let alignedLogs = matchRead && aligned == ids.count && failed <= ids.count
             let span = last - recentFirst
             let rate = recentFrames >= 3 && span >= 500 ? Double(recentFrames - 1) * 1000 / Double(span) : nil
             let warning: String?
@@ -211,18 +244,20 @@ struct ScanStats: Sendable {
             } else {
                 warning = nil
             }
-            return ScanStats(start: begin, end: finish, frames: ids.count,
+            return ScanStats(start: begin.text, end: finish.text, frames: ids.count,
                              seconds: duration > 0 ? duration : -1,
                              fps: duration > 0 ? Double(ids.count - 1) / duration : -1,
                              markerMax: matchRead ? high : -1,
                              failures: alignedLogs ? failed : -1,
                              pointPeak: pointRead ? peak : -1,
-                             complete: stopped && coverage && pointRead && alignedLogs && !interrupted,
+                             complete: stopped && coverage && pointRead && alignedLogs &&
+                                !resumedWithoutFrames && !interrupted && !pauseFailed,
                              tailFailures: duration >= 10 && alignedLogs ? tailFailed : -1,
-                             matchedMarkers: observed ? markers.count : -1,
+                             matchedMarkers: observed ? aligned : -1,
                              zeroMarkers: observed ? zero : -1,
                              observedFailures: observed ? failed : -1,
-                             paused: paused, interrupted: interrupted, recentFPS: rate, trackingWarning: warning)
+                             paused: paused, interrupted: interrupted, pauseFailed: pauseFailed,
+                             recentFPS: rate, trackingWarning: warning)
         }
         return nil
     }
@@ -230,7 +265,7 @@ struct ScanStats: Sendable {
     /// Require a fresh 7 -> 8 transition from this scan. Always consult the live
     /// log, including on retries, because scanning may have since resumed.
     func backupWindow(base: URL, since: Date, now: Date = Date()) -> ClosedRange<Date>? {
-        guard frames > 0, start <= end, !interrupted else { return nil }
+        guard frames > 0, start <= end, !interrupted, !pauseFailed else { return nil }
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
         clock.calendar = Calendar(identifier: .gregorian)
@@ -247,9 +282,9 @@ struct ScanStats: Sendable {
         let wine = root.appendingPathComponent("Logs/wine.log")
         var pause: Date?
         let read = Self.tail(wine, root: root, cap: 12 << 20, requireLineEnd: true) { line in
-            // A late disconnect callback can follow the 7 -> 8 transition.
+            // A failure or disconnect can follow the 7 -> 8 transition.
             // Check again before publishing even when the UI has cached it.
-            if line.disconnectedPause {
+            if line.disconnectedPause || line.failedPause {
                 guard let stamp = line.timestamp, stamp.text < start else { pause = nil; return false }
             }
             guard line.has("Scan status changed from ") else { return true }
@@ -294,51 +329,54 @@ struct ScanStats: Sendable {
     fileprivate static func tail(_ file: URL, root: URL, cap: Int, requireLineEnd: Bool = false,
                                  unfinished: (() -> Void)? = nil,
                                  _ consume: (LogLine) -> Bool) -> Bool {
+        var entry = stat(), opened = stat()
         guard file.resolvingSymlinksInPath().path == file.path,
-              file.path.hasPrefix(root.path + "/"),
-              (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
-              let reader = try? FileHandle(forReadingFrom: file) else { return false }
-        defer { try? reader.close() }
-        do {
-            var offset = try reader.seekToEnd()
-            let endOffset = offset
-            let floor = offset > UInt64(cap) ? offset - UInt64(cap) : 0
-            var fragment = Data()
-            var hasLF = false
-            while offset > floor {
-                let count = Int(min(256 * 1024, offset - floor))
-                offset -= UInt64(count)
-                try reader.seek(toOffset: offset)
-                guard var data = try reader.read(upToCount: count), data.count == count else { return false }
-                if offset + UInt64(count) == endOffset && data.last != 10 {
-                    if requireLineEnd { return false }
-                    unfinished?()
-                }
-                if !fragment.isEmpty { data.append(fragment) }
-                let scanning = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
-                    var end = raw.count
-                    var cursor = count
-                    while let i = previousLF(raw, before: cursor) {
-                        cursor = i
-                        if hasLF && i + 1 < end && end - i <= 4096 &&
-                            !consume(LogLine(bytes: .init(rebasing: raw[(i + 1)..<end]))) { return false }
-                        hasLF = true
-                        end = i
-                    }
-                    if offset == 0 {
-                        if hasLF && end > 0 && end <= 4096 { _ = consume(LogLine(bytes: .init(rebasing: raw[0..<end]))) }
-                    } else if end <= 4096 {
-                        fragment = Data(raw[0..<end])
-                    } else {
-                        fragment = Data()
-                        hasLF = false
-                    }
-                    return true
-                }
-                if !scanning { return true }
+              file.path.hasPrefix(root.path + "/"), lstat(file.path, &entry) == 0,
+              entry.st_mode & S_IFMT == S_IFREG else { return false }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
+              opened.st_dev == entry.st_dev, opened.st_ino == entry.st_ino, opened.st_size >= 0 else { return false }
+        let size = Int(opened.st_size)
+        if size == 0 { return true }
+        let floor = max(0, size - cap)
+        let block = min(256 * 1024, size - floor)
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: block + 4096, alignment: 8)
+        defer { buffer.deallocate() }
+        let base = buffer.baseAddress!
+        var offset = size, fragment = 0
+        var hasLF = false
+        while offset > floor {
+            let count = min(block, offset - floor)
+            offset -= count
+            // Retain the short split record directly after the next read.
+            if fragment > 0 && count < block { memmove(base + count, base + block, fragment) }
+            guard readLogBytes(fd, offset: offset, into: .init(rebasing: buffer[..<count])) else { return false }
+            if offset + count == size && buffer[count - 1] != 10 {
+                if requireLineEnd { return false }
+                unfinished?()
             }
-            return floor == 0
-        } catch { return false }
+            let raw = UnsafeRawBufferPointer(start: base, count: count + fragment)
+            var end = raw.count, cursor = count
+            while let i = previousLF(raw, before: cursor) {
+                cursor = i
+                if hasLF && i + 1 < end && end - i <= 4096 &&
+                    !consume(LogLine(bytes: .init(rebasing: raw[(i + 1)..<end]))) { return true }
+                hasLF = true
+                end = i
+            }
+            if offset == 0 {
+                if hasLF && end > 0 && end <= 4096 { _ = consume(LogLine(bytes: .init(rebasing: raw[..<end]))) }
+            } else if end <= 4096 {
+                fragment = end
+                memmove(base + block, base, fragment)
+            } else {
+                fragment = 0
+                hasLF = false
+            }
+        }
+        return floor == 0
     }
 }
 
@@ -380,30 +418,67 @@ struct SpeckleStatus: Equatable, Sendable {
     }
 }
 
+private struct LaserFrame {
+    let time: LogTime
+    // A second observation invalidates this ID, including on later rewrites.
+    private var count = -1
+    init(time: LogTime) { self.time = time }
+    var markers: Int? { count >= 0 ? count : nil }
+    mutating func record(markers: Int) { count = count == -1 ? markers : -2 }
+}
+
+/// Only materialize display strings for the endpoints, not for every
+/// observation. The day ordinal is independent of the current time zone.
+private struct LogTime {
+    var milliseconds = 0
+    var ymd = 0
+    var text: String {
+        let ms = milliseconds % 86_400_000
+        return String(format: "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+                      ymd / 10000, ymd / 100 % 100, ymd % 100,
+                      ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    }
+}
+
+/// Numeric keys often end in "=" or "= ". Check that sparse byte first,
+/// then compare the complete key only at a possible match.
+@inline(__always)
+func afterLogKey(_ key: StaticString, in bytes: UnsafeRawBufferPointer) -> Int? {
+    let n = key.utf8CodeUnitCount
+    guard n > 0, let start = bytes.baseAddress, bytes.count >= n else { return nil }
+    let needle = key.utf8Start
+    let anchor = needle[n - 1] == 61 ? n - 1 : (n >= 2 && needle[n - 2] == 61 ? n - 2 : 0)
+    var cursor = anchor
+    let limit = bytes.count - n + anchor + 1
+    while cursor < limit,
+          let p = memchr(start + cursor, Int32(needle[anchor]), limit - cursor) {
+        let i = start.distance(to: UnsafeRawPointer(p)) - anchor
+        if memcmp(start + i, needle, n) == 0 { return i + n }
+        cursor = i + anchor + 1
+    }
+    return nil
+}
+
 /// Parse only the numeric fields used above. Retain no lines, paths, or identifiers.
 private struct LogLine {
     let bytes: UnsafeRawBufferPointer
-    func after(_ key: StaticString) -> Int? {
-        let n = key.utf8CodeUnitCount
-        guard n > 0, let start = bytes.baseAddress, bytes.count >= n else { return nil }
-        let needle = key.utf8Start
-        // Numeric keys end in "=" or "= ". Check that sparse byte first
-        // and compare the complete key only at a possible match.
-        let anchor = needle[n - 1] == 61 ? n - 1 : (n >= 2 && needle[n - 2] == 61 ? n - 2 : 0)
-        var cursor = anchor
-        let limit = bytes.count - n + anchor + 1
-        while cursor < limit,
-              let p = memchr(start + cursor, Int32(needle[anchor]), limit - cursor) {
-            let i = start.distance(to: UnsafeRawPointer(p)) - anchor
-            if memcmp(start + i, needle, n) == 0 { return i + n }
-            cursor = i + anchor + 1
-        }
-        return nil
-    }
+    func after(_ key: StaticString) -> Int? { afterLogKey(key, in: bytes) }
     func has(_ key: StaticString) -> Bool { after(key) != nil }
     var disconnectedPause: Bool {
         (has("PauseScanForDeviceDisconnect:") && !has("no disconnect pause needed")) ||
             (has("Async scan pause finished:") && has("scan_status=8, online=false"))
+    }
+    var failedPause: Bool {
+        if has("Wait scan pause timeout") { return true }
+        guard let start = after("Async scan pause finished:") else { return false }
+        // The SDK also uses this callback on a successful start (status 7).
+        // Only an explicit non-zero error code constitutes an error here.
+        return String(decoding: bytes[start...], as: UTF8.self).split(separator: ",").contains { field in
+            let parts = field.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "error_code",
+                  let code = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+            return code != 0
+        }
     }
     var scanStatus: (from: Int, to: Int)? {
         guard let index = after("Scan status changed from ") else { return nil }
@@ -425,7 +500,7 @@ private struct LogLine {
         if j < bytes.count && ![9, 13, 32, 44].contains(bytes[j]) { return nil }
         return n
     }
-    var timestamp: (milliseconds: Int, text: String)? {
+    var timestamp: LogTime? {
         // A Wine message can have a libusb prefix. A plugin can also prefix
         // its clock with a numeric worker id, e.g. [2024] [2026-...].
         guard bytes.count >= 25 else { return nil }
@@ -451,7 +526,7 @@ private struct LogLine {
             let month = m <= 2 ? m + 9 : m - 3
             let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + d
             let time = ((days * 24 + h) * 3600 + min * 60 + sec) * 1000 + ms
-            return (time, String(decoding: bytes[i..<(i+23)], as: UTF8.self))
+            return LogTime(milliseconds: time, ymd: y * 10000 + m * 100 + d)
         }
         return nil
     }

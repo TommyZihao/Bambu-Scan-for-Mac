@@ -22,6 +22,7 @@ final class ScanModel: ObservableObject {
     var showingInfrared: Bool { infrared != nil || recentInfrared != nil }
     @Published private(set) var storage = StorageStatus(bytes: -1)
     @Published private(set) var flowWarning: String?
+    @Published private(set) var flowStatus: String?
     @Published private(set) var connection: ConnectionSnapshot?
     @Published private(set) var wifiStatus = WiFiActivity.Status.off
     private let wifiObserver = WiFiObserver()
@@ -129,6 +130,8 @@ final class ScanModel: ObservableObject {
             connection = nil
             stopWiFiObservation()
             watch = InputWatch()
+            flowWarning = nil
+            flowStatus = nil
             link = launch == nil ? .idle : .waiting
         }
         let force = session != launch || full
@@ -153,7 +156,7 @@ final class ScanModel: ObservableObject {
             let storage = StorageStatus(bytes: Runtime.free)
             let ir = irMonitor.recent(base: Runtime.base, since: launch, force: force)
             let blue = monitor.sample(base: Runtime.base, force: force, session: launch,
-                infraredStart: ir?.canReuseBlueHistory == true ? ir?.start : nil, infraredMatch: ir?.timestamp)
+                infraredStart: ir?.hasConfirmedLiveMatches == true ? ir?.start : nil, infraredMatch: ir?.end)
             let stats = blue.stats
             let currentIR = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
             let speckle = currentIR == nil ? SpeckleStatus.recent(base: Runtime.base) : nil
@@ -221,7 +224,7 @@ final class ScanModel: ObservableObject {
                 var updatedRounds = self.rounds
                 updatedRounds.observe(launch: launch, laser: usingIR || blue.historyOnly ? nil : stats, match: currentIR)
                 if self.rounds != updatedRounds { self.rounds = updatedRounds }
-                let finished = stats?.complete == true || stats?.paused == true
+                let finished = stats?.complete == true || stats?.paused == true || stats?.pauseFailed == true || stats?.interrupted == true
                 self.history.update(now: sampled, launch: launch, live: live,
                     end: usingIR ? self.infrared?.timestamp : stats?.end,
                     complete: usingIR ? self.infrared?.state != .scanning : finished,
@@ -230,7 +233,18 @@ final class ScanModel: ObservableObject {
                 let blueWarning = self.watch.warning(now: sampled, session: launch,
                     freshFrame: self.history.samples.last?.input != nil, end: stats?.end,
                     pointPeak: stats?.pointPeak ?? -1, finished: usingIR || finished)
-                self.flowWarning = usingIR ? self.infrared?.warning : (blueWarning ?? self.history.warning)
+                let currentFailure = stats.flatMap { s in
+                    (s.pauseFailed || s.interrupted) && !blue.historyOnly &&
+                        ScanMonitor.belongsToLaunch(s.start, session: launch, now: sampled) ? s.coverageAdvice : nil
+                }
+                self.flowWarning = usingIR ? self.infrared?.warning : (currentFailure ?? blueWarning ?? self.history.warning)
+                if usingIR {
+                    self.flowStatus = currentIR?.flowStatus
+                } else if currentFailure != nil {
+                    self.flowStatus = stats?.pauseFailed == true ? "暂停异常" : "扫描曾中断"
+                } else {
+                    self.flowStatus = self.watch.stalled ? "未见新激光帧" : nil
+                }
                 if self.wantsQuality { self.loadQuality(force: false) }
                 if live != self.live { self.live = live }
                 self.backupFolder = folder
@@ -498,7 +512,7 @@ final class ScanModel: ObservableObject {
 
     private var currentStamp: String {
         guard let s = stats else { return "" }
-        return "\(s.identity)/\(s.frames)/\(s.matchedMarkers)/\(s.zeroMarkers)/\(s.observedFailures)/\(s.complete)/\(s.paused)"
+        return "\(s.identity)/\(s.frames)/\(s.matchedMarkers)/\(s.zeroMarkers)/\(s.observedFailures)/\(s.complete)/\(s.paused)/\(s.interrupted)/\(s.pauseFailed)"
     }
 
     func loadQuality(force: Bool) {

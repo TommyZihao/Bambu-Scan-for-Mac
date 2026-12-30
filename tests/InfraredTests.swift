@@ -101,12 +101,15 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         guard let active = stats(2500) else { throw Failure(description: "missing active scan") }
         try check(active.successes == 3 && active.failures == 1 && active.index == 2, "count messages, not indices")
         try cadence(active, 2, 500, 1)
-        try check(active.canReuseBlueHistory, "fresh infrared input")
+        try check(active.hasConfirmedLiveMatches && active.canReuseBlueHistory, "fresh infrared input")
         try check(active.recentRate == 2 && active.rate == 2, "success message rate")
         try check(active.isActive && !active.complete && window(active) == nil, "active backup")
         try check(stats(7399)?.warning == nil && stats(7400)?.warning?.contains("没有新的匹配结果") == true,
                   "early stall without new results")
         try check(stats(7400)?.silentSeconds == 5 && active.silentSeconds == 0.1, "live silence clock")
+        try check(stats(7399)?.flowStatus == nil && stats(7400)?.flowStatus == "未见新匹配", "stale link badge")
+        try check(stats(7400)?.warning?.contains("5.0 秒") == true &&
+                  stats(9771)?.warning?.contains("7.4 秒") == true, "live silence duration was not updated")
         try check(stats(10400)?.recentRate == nil, "do not repeat stale rates")
         try check(stats(999) == nil, "clock before scan start")
         print("PASS active infrared, missing data, zero progress and stale success detection")
@@ -114,6 +117,17 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try append(stopping, wine)
         try check(stats(10549)?.state == .pausing && stats(10549)?.warning == nil, "pause grace period")
         try check(stats(10550)?.warning != nil && stats(10550)?.complete == false, "pause timeout")
+        try check(stats(10550)?.pendingPauseSeconds == 8 && stats(10550)?.silentSeconds == 0.15 &&
+                  stats(10550)?.warning?.contains("请求暂停前") == false, "normal final frame isn't a stall")
+        try write(start + pause(17171), wine)
+        let stalled = stats(112171)
+        try check(stalled?.state == .pausing && stalled?.pendingPauseSeconds == 95 &&
+                  stalled?.silentSeconds == 14.771 && stalled?.warning?.contains("14.8") == true &&
+                  stalled?.warning?.contains("95 秒") == true && stalled?.complete == false,
+                  "pause callback wait confused with pre-pause gap")
+        try check(stats(113171)?.pendingPauseSeconds == 96 && stats(113171)?.silentSeconds == 14.771,
+                  "no extra writes needed to advance pause clock")
+        try write(start + stopping, wine)
         try append(stop + String(ack.dropLast()), wine)
         try append(match(2700, 3) + match(2800, 3, failure: true), plugin)
         try check(stats()?.state == .pausing && stats()?.complete == false, "partial pause callback")
@@ -123,9 +137,12 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try check(done.start == stamp(1000) && done.end == stamp(2800) && done.timestamp == stamp(2700), "local timestamps")
         try check(done.index == 3 && done.successes == 4 && done.failures == 2, "include in-flight final matches")
         try cadence(done, 3, 500, 1)
-        try check(!done.canReuseBlueHistory && done.cadenceCSV.hasSuffix(",3,500,1\n"), "cadence export after pause")
+        try check(!done.hasConfirmedLiveMatches && !done.canReuseBlueHistory &&
+                  done.cadenceCSV.hasSuffix(",3,500,1\n"), "cadence export after pause")
         try check(done.pointPeak == 42 && done.seconds == 1.55, "peak or scan duration")
         try check(!done.combined && !done.interrupted && done.silentSeconds == nil, "ordinary online pause")
+        try check(done.pendingPauseSeconds == nil, "pause timer must stop after acknowledgement")
+        try check(done.flowStatus == nil && stalled?.flowStatus == "暂停未确认", "pending link badge")
         guard let interval = window(done) else { throw Failure(description: "missing backup window") }
         try check(interval.lowerBound == time(1000) &&
                   abs(interval.upperBound.timeIntervalSince(time(18400))) < 0.0001, "backup window")
@@ -260,14 +277,21 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try write(match(750, 0), plugin)
         try check(stats() == nil, "prior speckle data leaked into combined mode")
         try append(rows, plugin)
+        try check(stats(2399) == nil && stats(2400)?.combined == true,
+                  "an explicit replay cutoff must not accept future matches")
         guard let combined = stats(2500) else { throw Failure(description: "missing combined scan") }
-        try check(combined.combined && !combined.canReuseBlueHistory && combined.successes == 3 &&
+        try check(combined.combined && combined.hasConfirmedLiveMatches &&
+                  !combined.canReuseBlueHistory && combined.successes == 3 &&
                   combined.state == .scanning, "combined mode must be display-only")
+        try write(mixedStart + line(2300, "[DeviceHomeSync] toolbar device status changed: online=false"), wine)
+        try check(stats(2500)?.hasConfirmedLiveMatches == false, "disconnected combined scan appeared live")
+        try write(mixedStart, wine)
         try check(stats(7500)?.warning?.contains("红外") == false && stats(7500)?.warning?.contains("散斑") == false,
                   "mode-specific stall wording")
         try append(stopping + stop + ack, wine)
         guard let mixedDone = stats() else { throw Failure(description: "missing combined pause") }
-        try check(mixedDone.combined && mixedDone.paused && !mixedDone.interrupted && !mixedDone.complete &&
+        try check(mixedDone.combined && !mixedDone.hasConfirmedLiveMatches &&
+                  mixedDone.paused && !mixedDone.interrupted && !mixedDone.complete &&
                   mixedDone.silentSeconds == nil && window(mixedDone) == nil, "combined mode auto-backup")
         var displayOnly = InfraredBackupTrigger()
         try check(!displayOnly.update(combined, enabled: true, running: true) &&
@@ -401,5 +425,34 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try fm.removeItem(at: laser)
         try check(stats() == done && window(done) != nil, "failed to recover after rotation")
         print("PASS newest session, symlink rejection, size limits and file rotation")
+
+        let block = 256 << 10
+        let filler = String(repeating: String(repeating: "x", count: 1023) + "\n", count: 255)
+        func splitPrefix(_ bytes: Int) -> String {
+            filler + String(repeating: "x", count: block - filler.utf8.count - bytes - 1) + "\n"
+        }
+        try write(splitPrefix(19) + paused, wine)
+        try write(splitPrefix(10) + rows, plugin)
+        try write(splitPrefix(5) + line(999, "laser3d num(src) = 9, frame id = 2"), laser)
+        try check(stats(force: true)?.successes == 3, "split record lost during cold read")
+        let tail = match(2700, 3) + match(2800, 3, failure: true)
+        try append(filler + filler + String(tail.dropLast()), plugin)
+        try check(stats()?.complete == false && stats()?.successes == 4, "incomplete tail during large append")
+        try append("\n", plugin)
+        try check(stats() == done && stats(force: true) == done && window(done) != nil,
+                  "block boundaries changed counts, pause state or freshness")
+        let changed = rows.replacingOccurrences(of: match(1400, 0), with: match(1400, 2))
+        try write(splitPrefix(12) + changed + tail, plugin)
+        try check(stats()?.complete == false, "rewritten sequence accepted")
+        try write(splitPrefix(12) + allRows + "\n", plugin)
+        try check(stats() == done, "same-inode regrowth missed an earlier rewrite in the overlap")
+        let oversized = String(repeating: "x", count: 2 * block)
+        try write(oversized + match(1300, 0) + allRows, plugin)
+        try check(stats()?.successes == 4 && stats()?.complete == false,
+                  "oversized suffix became a valid row or authorized a backup")
+        try write(splitPrefix(3) + line(2000, "laser3d num(src) = 9, frame id = 2"), laser)
+        try write(allRows, plugin)
+        try check(stats() == nil, "split overlapping laser row failed to block matching history")
+        print("PASS multi-block reads, partial appends, boundary rewrites and oversized suffixes")
     }
 }

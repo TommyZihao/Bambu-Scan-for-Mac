@@ -14,7 +14,10 @@ struct InfraredStats: Equatable, Sendable {
     /// Gaps between main-thread result messages, including failures. No
     /// estimate of camera FPS or packet loss. A long gap is strictly > 200 ms.
     let longGaps, longestGapMS, peakFailures: Int
-    let canReuseBlueHistory: Bool
+    /// A reliable matching stream without simultaneous laser input, including
+    /// the combined mode. This is a display hint and never authorizes backup.
+    let hasConfirmedLiveMatches: Bool
+    var canReuseBlueHistory: Bool { hasConfirmedLiveMatches && !combined }
     /// Only a successful, explicitly offline pause acknowledgement sets this.
     let interrupted: Bool
     /// Speckle results in the distinct 5/2/0 mode are for display only.
@@ -22,6 +25,9 @@ struct InfraredStats: Equatable, Sendable {
     /// Time since the last result of either kind. An interrupted pause freezes
     /// this at the first observed offline event or pause request.
     let silentSeconds: Double?
+    /// Pending pause time is a separate clock. Waiting for the callback
+    /// cannot extend an input gap observed before requesting the pause.
+    let pendingPauseSeconds: Int?
     let seconds: Double
     let rate, recentRate: Double?
     let state: InfraredState
@@ -96,13 +102,11 @@ final class InfraredMonitor: @unchecked Sendable {
     private var matches = IRStream(IRMatches())
     private var laser = IRStream(IRLaser())
 
-    func recent(base: URL, since launch: Date?, now: Date = Date(), force: Bool = false) -> InfraredStats? {
+    func recent(base: URL, since launch: Date?, now: Date? = nil, force: Bool = false) -> InfraredStats? {
         lock.lock()
         defer { lock.unlock() }
         let root = base.resolvingSymlinksInPath()
-        let nowMS = IRClock.milliseconds(now)
         let floor = launch.map(IRClock.milliseconds) ?? 0
-        guard floor <= nowMS else { return nil }
         let refresh = clock.updateZone() || force
         let readWine = wine.read(root.appendingPathComponent("Logs/wine.log"), cap: 12 << 20,
                         key: floor, force: refresh, initial: IRScan()) { value, line in
@@ -110,7 +114,7 @@ final class InfraredMonitor: @unchecked Sendable {
         }
         guard readWine else { return nil }
         let scan = wine.value
-        guard let start = scan.begin, start >= floor, start <= nowMS,
+        guard let start = scan.begin, start >= floor,
               scan.infrared || scan.combined else { return nil }
         let folders = ScanStats.sessions(root: root)
         guard let dir = folders.first,
@@ -130,6 +134,12 @@ final class InfraredMonitor: @unchecked Sendable {
             value, line in
             value.consume(line, clock: self.clock, start: start)
         }
+        // The matcher can legitimately append during a cold wine.log read.
+        // A live clock from before the read makes that result look like a
+        // future event and briefly drops the entire combined-mode display.
+        // Explicit cutoffs for backup checks and replays remain strict.
+        let nowMS = IRClock.milliseconds(now ?? Date())
+        guard start <= nowMS else { return nil }
         let m = matches.value
         let noLaser = !laser.value.invalid && ((laserRead && laser.complete) || laser.absent)
         let reliable = read && wine.complete && matches.complete &&
@@ -150,7 +160,9 @@ final class InfraredMonitor: @unchecked Sendable {
         }
         let recent = state == .scanning ? m.recentRate(now: nowMS) : nil
         let interrupted = scan.interrupted && (pause ?? Int.max) <= nowMS
-        let silenceEnd = interrupted ? scan.silenceEnd : (state == .scanning ? nowMS : nil)
+        let pending = state == .pausing ? (scan.request ?? scan.exit) : nil
+        let waitSeconds = pending.flatMap { $0 >= start && $0 <= nowMS ? (nowMS - $0) / 1000 : nil }
+        let silenceEnd = interrupted ? scan.silenceEnd : (state == .scanning ? nowMS : pending)
         let silence: Double?
         if reliable, let last = m.last, let silenceEnd, silenceEnd >= last {
             silence = Double(silenceEnd - last) / 1000
@@ -158,10 +170,13 @@ final class InfraredMonitor: @unchecked Sendable {
         let warning: String?
         if state == .paused && interrupted {
             warning = "设备离线时扫描已暂停。本段不会自动备份，请先在 Bambu Scan 核对并保存项目。"
-        } else if state == .pausing && (scan.pauseError || nowMS - (scan.request ?? scan.exit ?? nowMS) >= 8_000) {
-            warning = "暂停尚未完成。请保持连接，等待软件确认，避免强制退出。"
+        } else if state == .pausing && scan.pauseError {
+            warning = "软件报告暂停出错或超时。请核对项目和设备状态，本段不会自动备份。"
+        } else if let waitSeconds, waitSeconds >= 8 {
+            let gap = silence.flatMap { $0 >= 5 ? String(format:"请求暂停前已有 %.1f 秒未见新匹配结果。",$0) : nil } ?? ""
+            warning = gap + "已等 \(waitSeconds) 秒，仍未收到暂停完成确认。请保持连接，不要重复点暂停。"
         } else if state == .scanning, let silence, silence >= 5 {
-            warning = "至少 5 秒没有新的匹配结果。请检查预览和设备连接，日志也可能延迟。"
+            warning = String(format:"已 %.1f 秒没有新的匹配结果。请检查预览和设备连接，日志也可能延迟。", silence)
         } else if state == .scanning && reliable && m.streak >= 2 &&
                     nowMS - (m.lastSuccess ?? start) >= 5_000 {
             warning = "仍有匹配结果，但连续匹配失败。请放慢移动，回到已扫位置等待识别。"
@@ -188,8 +203,9 @@ final class InfraredMonitor: @unchecked Sendable {
                              longGaps: reliable && m.longestGapMS >= 0 ? m.longGaps : -1,
                              longestGapMS: reliable ? m.longestGapMS : -1,
                              peakFailures: reliable ? m.peakFailures : -1,
-                             canReuseBlueHistory: live && scan.confirmedActive && reliable && noLaser,
+                             hasConfirmedLiveMatches: live && scan.confirmedActive && reliable && noLaser,
                              interrupted: interrupted, combined: scan.combined, silentSeconds: silence,
+                             pendingPauseSeconds: waitSeconds,
                              seconds: duration, rate: rate, recentRate: recent,
                              state: state, warning: warning, complete: evidence,
                              began: IRClock.date(start), confirmed: pause.map(IRClock.date),
@@ -222,7 +238,7 @@ private struct IRScan {
     private var invalid = false
     private var ended = false
     private var lastState = 0
-    var confirmedActive: Bool { infrared && confirmedMode && !invalid && state == .scanning }
+    var confirmedActive: Bool { (infrared || combined) && confirmedMode && !invalid && state == .scanning }
     var state: InfraredState {
         if ended { return .ended }
         if confirmed != nil { return .paused }
@@ -470,12 +486,7 @@ private final class IRClock {
 private struct IRLine {
     let bytes: UnsafeRawBufferPointer
 
-    func after(_ text: StaticString) -> Int? {
-        let n = text.utf8CodeUnitCount
-        guard let base = bytes.baseAddress, bytes.count >= n,
-              let match = memmem(base, bytes.count, text.utf8Start, n) else { return nil }
-        return base.distance(to: UnsafeRawPointer(match)) + n
-    }
+    func after(_ text: StaticString) -> Int? { afterLogKey(text, in: bytes) }
     func has(_ text: StaticString) -> Bool { after(text) != nil }
 
     func modeValue(_ key: StaticString) -> Int? {
@@ -605,39 +616,66 @@ private struct IRStream<Value> {
             skip = min(overlap, cursor)
             offset = cursor - skip
         }
-        var data = Data(count: size - offset)
-        let ok = data.withUnsafeMutableBytes { (b: UnsafeMutableRawBufferPointer) -> Bool in
-            var pos = 0
-            while pos < b.count {
-                let n = pread(fd, b.baseAddress! + pos, b.count - pos, off_t(offset + pos))
-                if n < 0 && errno == EINTR { continue }
-                if n <= 0 { return false }
-                pos += n
-            }
-            return true
-        }
-        guard ok else { self = Self(initial); return false }
-        if skip > 0 && data.prefix(skip).hashValue != anchor {
-            return read(file, cap: cap, key: key, force: true, initial: initial, consume)
-        }
         if skip == 0 {
             value = initial
             clipped = offset > 0
+            cursor = 0
         }
-        var pos = skip
-        data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-            guard let base = b.baseAddress else { return }
-            while pos < b.count, let p = memchr(base + pos, 10, b.count - pos) {
-                let end = base.distance(to: UnsafeRawPointer(p))
-                if end - pos > 16_384 { clipped = true }
-                else if pos < end && (pos > 0 || offset == 0) {
-                    consume(&value, IRLine(bytes: UnsafeRawBufferPointer(rebasing: b[pos..<end])))
+        // Cold reads used to allocate up to 16 MiB per stream. Keep only the
+        // boundary hash input and one split record across 256 KiB blocks.
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(1, min(256 << 10, size - offset)),
+                                                           alignment: 8)
+        defer { buffer.deallocate() }
+        let base = buffer.baseAddress!
+        func fingerprint(_ span: Range<Int>) -> Int {
+            var hash = Hasher()
+            hash.combine(bytes: UnsafeRawBufferPointer(rebasing: buffer[span]))
+            return hash.finalize()
+        }
+        var pos = skip, retained = 0
+        var discard = offset > 0 && skip == 0
+        while offset < size {
+            let count = min(buffer.count, size - offset)
+            guard readLogBytes(fd, offset: offset + retained, into: .init(rebasing: buffer[retained..<count]))
+            else { self = Self(initial); return false }
+            if skip > 0 {
+                guard fingerprint(0..<skip) == anchor else {
+                    return read(file, cap: cap, key: key, force: true, initial: initial, consume)
                 }
+                skip = 0
+            }
+            while pos < count, let p = memchr(base + pos, 10, count - pos) {
+                let end = base.distance(to: p)
+                if end - pos > 16_384 { clipped = true }
+                else if !discard && pos < end {
+                    consume(&value, IRLine(bytes: UnsafeRawBufferPointer(rebasing: buffer[pos..<end])))
+                }
+                discard = false
                 pos = end + 1
             }
+            let first = max(0, pos - overlap)
+            if offset + count == size {
+                // A cut or oversized line can leave too little overlap for a
+                // safe append. Re-read the bounded tail on the next change.
+                cursor = (offset == 0 || pos >= overlap) && !discard ? offset + pos : 0
+                anchor = fingerprint(first..<pos)
+                break
+            }
+            if count - pos > 16_384 {
+                // Skip the entire oversized line, even if it spans many
+                // blocks. A valid-looking suffix of it is never a new row.
+                clipped = true
+                discard = true
+                offset += count
+                pos = 0
+                retained = 0
+            } else {
+                retained = count - first
+                memmove(base, base + first, retained)
+                offset += first
+                pos -= first
+            }
         }
-        cursor = offset + pos
-        anchor = data[max(0, pos - overlap)..<pos].hashValue
         path = file
         self.key = key
         absent = false

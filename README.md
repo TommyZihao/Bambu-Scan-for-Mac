@@ -6,7 +6,7 @@
 
 [下载 1.3.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.3.0/S1-Scan-for-Mac-1.3.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.3.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
 
-> **当前开发分支为 1.4.0 本机预览版**，上方下载链接仍为稳定版 1.3.0。预览版新增[红外统计、连接记录与备份校验](docs/PREVIEW-1.4.md)。两版使用独立的偏好设置，共用 Bambu Scan 和项目目录。请勿同时运行两个助手。
+> **[下载 1.4.0 预览 9 并查看安装步骤](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.4.0-preview9)**　遇到 S1 有线扫描中断，可试用新版的「均衡优化」。新版减少重复设备检查，增加停流提示、暂停核对和备份校验。已在一台 M3 Max 上测试，建议 USB 3 直连。两版共用 Bambu Scan 和项目目录，请勿同时运行。
 
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
 
@@ -104,7 +104,7 @@ curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-1
 ./package.sh
 ```
 
-只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。已安装后可使用以下命令检查环境或输出数字统计。
+只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。预览 9 可另用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.4.0-preview9-arm64.dmg` 复查。下面的命令对应正式版，预览版请把应用名改为 `S1 扫描助手 1.4 预览.app`。
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"

@@ -9,7 +9,7 @@ import Foundation
     private static func sample(_ start: String, _ end: String, complete: Bool = true,
                                frames: Int = 4, failures: Int = 1) -> ScanStats {
         ScanStats(start: start, end: end, frames: frames, seconds: 1, fps: 3, markerMax: 4,
-                  failures: failures, pointPeak: 30, complete: complete, tailFailures: -1)
+                  failures: failures, pointPeak: 30, complete: complete, tailFailures: -1, paused: complete)
     }
 
     private static func testTrigger() {
@@ -120,6 +120,38 @@ import Foundation
         precondition(read()?.complete == true && read()?.pointPeak == 42)
         print("PASS device-only append, forced refresh, late points, split status, rotation and truncation")
 
+        var pauseTrigger = BackupTrigger()
+        func triggered(_ sample: ScanStats?) -> Bool {
+            pauseTrigger.update(sample, enabled: true, running: true)
+        }
+        precondition(!triggered(sample("2029", "2029")))
+        let later = "2030-06-08 12:00:00.200"
+        let timeout = "[\(later)] Wait scan pause timeout\n"
+        let failure = "[\(later)] Async scan pause finished: error_code=2, scan_status=8, online=true\n"
+        try append(timeout)
+        precondition(read()?.pauseFailed == true && !triggered(read()))
+        try put(point(42) + stop, wine)
+        precondition(read()?.complete == true)
+        try append(failure)
+        precondition(read()?.pauseFailed == true && !triggered(read()))
+        try put(point(42) + stop, wine)
+        precondition(read()?.complete == true)
+        // The marker lies outside the 128-byte overlap when the last LF arrives.
+        try append(String(failure.dropLast()) + String(repeating: " ", count: 160))
+        precondition(read()?.paused == false && !triggered(read()))
+        try append("\n")
+        precondition(read()?.pauseFailed == true && !triggered(read()))
+        try put(point(42) + stop, wine)
+        precondition(read()?.complete == true)
+        try append("[\(later)] Scan status changed from 8 to 7\n" +
+                   "[2030-06-08 12:00:00.250] Scan status changed from 7 to 8\n")
+        precondition(read()?.complete == false && read()?.paused == false && !triggered(read()))
+        try put(point(42) + stop + "[\(later)] Scan status changed from 8 to 0\n", wine)
+        precondition(read()?.complete == true && read()?.paused == false && !triggered(read()))
+        try put(point(42) + stop, wine)
+        precondition(read()?.complete == true && triggered(read()) && !triggered(read()))
+        print("PASS late pause errors, timeouts, split callbacks, empty resume and historical backup veto")
+
         try put(frame1 + frame2, laser) // Same mtime, changed size.
         precondition(read()?.frames == 2 && read()?.complete == false)
         let pausedCount = parses
@@ -218,6 +250,29 @@ import Foundation
             try writer.write(contentsOf: Data(text.utf8))
         }
         let point = "[" + d + "] [SlotUpdateScanPointCount:1704] count=28\n"
+        precondition(ScanMonitor.belongsToLaunch(c, session: launch, now: now))
+        precondition(!ScanMonitor.belongsToLaunch(c, session: now, now: now))
+        precondition(!ScanMonitor.belongsToLaunch(d, session: launch, now: launch))
+        precondition(!ScanMonitor.belongsToLaunch(d, session: nil, now: now))
+        precondition(!ScanMonitor.belongsToLaunch("invalid", session: launch, now: now))
+        var reads = 0
+        let blank = ScanMonitor { _ in reads += 1; return nil }
+        func noFrames(_ elapsed: Double, start: String? = c) {
+            let snapshot = blank.sample(base: base, session: launch, infraredStart: start,
+                                        infraredMatch: d, now: now.addingTimeInterval(elapsed))
+            precondition(snapshot.stats == nil && snapshot.historyOnly == (start != nil))
+        }
+        noFrames(0)
+        try append(point, to: wine)
+        noFrames(3)
+        precondition(reads == 1)
+        noFrames(6)
+        precondition(reads == 2)
+        try append("new laser data\n", to: marker)
+        noFrames(7)
+        noFrames(7, start: nil)
+        precondition(reads == 4)
+        print("PASS session boundaries, bounded retry of empty laser history and live data invalidation")
         _ = poll(true, last: c)
         for _ in 0..<42 {
             try append(point, to: wine)
@@ -246,7 +301,7 @@ import Foundation
         _ = poll(true)
         _ = poll(false)
         for update in ["Scan status changed from 7 to 8\n", "light_source_mode 1\n",
-                       "Async scan pause finished\n", "Scan status ch", "anged from 8 to 7\n",
+                       "Async scan pause finished\n", "Wait scan pause timeout\n", "Scan status ch", "anged from 8 to 7\n",
                        String(repeating: "x", count: 256 << 10) + "\n"] {
             try append(update, to: wine)
             _ = poll(true)

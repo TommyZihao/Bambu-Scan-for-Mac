@@ -74,6 +74,15 @@ struct ScanRounds: Equatable {
 }
 
 extension InfraredStats {
+    var flowStatus: String? {
+        switch state {
+        case .scanning where (silentSeconds ?? 0) >= 5: return "未见新匹配"
+        case .pausing where warning != nil: return "暂停未确认"
+        case .paused where interrupted: return "扫描曾中断"
+        default: return nil
+        }
+    }
+
     var matchingCSV: String {
         let mode = combined ? "blue_cross" : "infrared"
         let silent = silentSeconds.map { String($0) } ?? ""

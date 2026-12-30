@@ -26,8 +26,10 @@ check_source() {
 }
 check_source source/unixlib.h 2fc22702074a5e4bf7ae959d69507651a66dbe0d1fc8f0a4ecda8a0b673f864e
 check_source source/unixlib.c b9047a94644e77f54e079c15e775b38f7287d0dd9a176451d2648fb51cc208a4
-patch -s -p1 -o "$WORK/unixlib.c" source/unixlib.c <hotplug.patch
-check_source "$WORK/unixlib.c" dc3a21424030226829284aedcf07326e17d7457560da02c98b4378a7acc897b6
+patch -s -p1 -o "$WORK/hotplug.c" source/unixlib.c <hotplug.patch
+check_source "$WORK/hotplug.c" dc3a21424030226829284aedcf07326e17d7457560da02c98b4378a7acc897b6
+patch -s -p1 -o "$WORK/unixlib.c" "$WORK/hotplug.c" <stable-device.patch
+check_source "$WORK/unixlib.c" 9cbad958a549e1ae24f8a079dd53f668ec5e4e38e1d864a96e3b8c2cd106eb31
 SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 [[ -d "$SDK" ]] || SDK="$(xcrun --sdk macosx --show-sdk-path)"
 compile() {

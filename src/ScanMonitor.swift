@@ -83,7 +83,9 @@ final class ScanMonitor: @unchecked Sendable {
         // Rotation, truncation, large changes and I/O failures force a fresh parse.
         func matches(_ old: Signature, infraredHistory: Bool = false) -> Bool {
             guard plugins == old.plugins, wine == old.wine else { return false }
-            if infraredHistory && (!completeLine || !old.completeLine) { return false }
+            // The next append can finish a pause error line whose prefix is
+            // longer than the overlap. Never carry a split record across polls.
+            guard completeLine && old.completeLine else { return false }
             if stamp == old.stamp { return boundary == old.boundary }
             let delta = stamp.bytes - old.stamp.bytes
             guard stamp.device == old.stamp.device, stamp.inode == old.stamp.inode,
@@ -102,6 +104,7 @@ final class ScanMonitor: @unchecked Sendable {
                 let lines = bytes[start...]
                 guard lines.range(of: Data("Scan status changed from ".utf8)) == nil,
                       lines.range(of: Data("PauseScanForDeviceDisconnect:".utf8)) == nil,
+                      lines.range(of: Data("Wait scan pause timeout".utf8)) == nil,
                       lines.range(of: Data("Async scan pause".utf8)) == nil else { return false }
                 if infraredHistory {
                     return lines.range(of: Data("light_source_mode ".utf8)) == nil
@@ -112,7 +115,12 @@ final class ScanMonitor: @unchecked Sendable {
     }
 
     private var cached: (key: Signature, stats: ScanStats)?
-    private var history: (key: Signature, stats: ScanStats, start: Date, match: Date)?
+    private struct History {
+        let key: Signature
+        let stats: ScanStats?
+        let start, match, checked: Date
+    }
+    private var history: History?
     private var launch: Date?
     private let parse: (URL) -> ScanStats?
 
@@ -124,7 +132,7 @@ final class ScanMonitor: @unchecked Sendable {
         sample(base: base, force: force, session: nil, infraredStart: nil, infraredMatch: nil).stats
     }
 
-    /// Pass a start only for an actively scanning infrared interval. Historical
+    /// Pass a start only for verified live IR or combined tracking. Historical
     /// blue-light data is for display; disable the blue backup trigger for it.
     func sample(base: URL, force: Bool = false, session: Date?, infraredStart: String?,
                 infraredMatch: String?, now: Date = Date()) -> (stats: ScanStats?, historyOnly: Bool) {
@@ -142,15 +150,20 @@ final class ScanMonitor: @unchecked Sendable {
             // Point totals now describe infrared input. Cache even incomplete
             // historical intervals separately from ordinary pause snapshots.
             cached = nil
+            // During a match-only scan a new installation may have no laser
+            // history at all. Retry transient read failures after two polls.
             if let prior, prior.start == start, prior.match <= match,
+               prior.stats != nil || (0..<6).contains(now.timeIntervalSince(prior.checked)),
                let before, before.matches(prior.key, infraredHistory: true), signature(base) == before {
-                history = (before, prior.stats, start, match)
+                history = History(key: before, stats: prior.stats, start: start, match: match, checked: prior.checked)
                 return (prior.stats, true)
             }
             let stats = parse(base)
-            guard let stats, let end = Self.date(stats.end), end < start else { return (stats, false) }
-            if let before, before.completeLine, signature(base) == before {
-                history = (before, stats, start, match)
+            if let stats {
+                guard let end = Self.date(stats.end), end < start else { return (stats, false) }
+            }
+            if let before, let after = signature(base), after.matches(before, infraredHistory: true) {
+                history = History(key: after, stats: stats, start: start, match: match, checked: now)
             }
             return (stats, true)
         }
@@ -180,6 +193,11 @@ final class ScanMonitor: @unchecked Sendable {
         f.isLenient = false
         return f
     }()
+
+    static func belongsToLaunch(_ text: String, session: Date?, now: Date) -> Bool {
+        guard let session, let stamp = date(text) else { return false }
+        return session <= stamp && stamp <= now
+    }
 
     private static func date(_ text: String) -> Date? {
         guard text.utf8.count == 23, let date = clock.date(from: text),
@@ -221,19 +239,20 @@ struct BackupTrigger {
             return false
         }
         guard let stats, !stats.start.isEmpty, stats.end >= stats.start else { return false }
+        let eligible = stats.complete && stats.paused && !stats.interrupted && !stats.pauseFailed
         // Fixed-width local log timestamps sort chronologically. Ignore older
         // fallback sessions and late corrections to a previously completed scan.
         if let latestStart {
             guard stats.start >= latestStart else { return false }
             if stats.start == latestStart {
-                guard !finished, stats.complete else { return false }
+                guard !finished, eligible else { return false }
                 finished = true
                 return true
             }
         }
         let hadBaseline = latestStart != nil
         latestStart = stats.start
-        finished = stats.complete
-        return hadBaseline && stats.complete
+        finished = eligible || (!hadBaseline && stats.complete)
+        return hadBaseline && eligible
     }
 }

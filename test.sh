@@ -74,6 +74,8 @@ build/test-rounds
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused
 build/test-paused
 ./bridge/usb/test.sh
+./bridge/usb/trace/test.sh
+python3 -B scripts/test_release.py
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh

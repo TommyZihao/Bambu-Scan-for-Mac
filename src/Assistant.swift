@@ -40,10 +40,14 @@ struct Dashboard: View {
     @State private var confirmRepair = false
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
+        if model.link == .online, let status = model.flowStatus { return "已握手 · " + status }
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true { return "无线握手已确认" }
         return model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
     }
     private var linkAdvice: String {
+        if model.link == .online, model.flowStatus != nil {
+            return "握手已完成，扫描数据仍需单独核对。请先在 Bambu Scan 确认预览、点云和暂停状态，避免直接拔线。"
+        }
         if model.connection?.needsAttention == true {
             return "本次设备检查有异常，请先在 Bambu Scan 核对设备提示。"
         }
@@ -74,13 +78,13 @@ struct Dashboard: View {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
                     Text("S1 扫描助手").font(.system(size:23,weight:.bold))
-                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  预览版 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") 预览 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
                 VStack(alignment:.trailing, spacing:4) {
                     Label(model.running ? linkLabel : "Bambu Scan 未启动",systemImage:"waveform.path.ecg")
-                        .foregroundStyle(model.link == .online && model.running ? mint : .white.opacity(0.85))
+                        .foregroundStyle(model.running && model.flowStatus != nil ? .orange : (model.link == .online && model.running ? mint : .white.opacity(0.85)))
                     Text(model.device).font(.callout).foregroundStyle(.secondary)
                 }
                 Button {
@@ -93,6 +97,11 @@ struct Dashboard: View {
             Picker("功能",selection:$page) {
                 ForEach(["总览", "连接", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
+            if model.running, let warning = model.flowWarning {
+                Label(warning, systemImage:"exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }
             if model.wifiStatus == .repeated {
                 Label("附近网络列表反复更新。请收起 Wi-Fi 菜单，离开系统设置的 Wi-Fi 页面，保持热点连接。",
                       systemImage:"wifi.exclamationmark")
@@ -275,9 +284,7 @@ struct Dashboard: View {
             HistoryCard(title:model.showingInfrared ? "成功匹配" : "蓝光输入",unit:model.showingInfrared ? "次/秒" : "FPS",
                         color:.orange,samples:model.history.samples,field:\.input,minimumScale:model.showingInfrared ? (model.infrared?.combined == true ? 20 : 16) : 60)
         }
-        if let warning = model.flowWarning {
-            Label(warning,systemImage:"viewfinder.circle").foregroundStyle(.orange).font(.callout)
-        } else {
+        if model.flowWarning == nil || !model.running {
             Text("CPU 每核计 100%，共享内存可能重复计入。" + (model.showingInfrared ? "曲线统计近期成功匹配消息，暂停或无新记录时留空。" : "输入按近 2 秒激光帧估算，暂停或无新数据时留空。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -288,8 +295,8 @@ struct Dashboard: View {
             HStack {
                 Label("设备连接", systemImage:model.connection?.evidence.wirelessHandshake == true ? "wifi" : "cable.connector").font(.headline)
                 Spacer()
-                Text(model.link.rawValue).fontWeight(.medium)
-                    .foregroundStyle(model.link == .online ? mint : .secondary)
+                Text(linkLabel).fontWeight(.medium)
+                    .foregroundStyle(model.flowStatus != nil ? .orange : (model.link == .online ? mint : .secondary))
                 Button("重新检查") { model.refresh() }.disabled(model.busy)
             }
             if let s = model.connection {
@@ -398,9 +405,6 @@ struct Dashboard: View {
             }
             Text("间隔按主线程相邻匹配结果计算，包含失败。连续失败时仍在产生结果，可尝试移回已扫区域。两项都不能直接判断丢包。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            if page == "扫描质量", let warning = ir.warning {
-                Label(warning, systemImage:"viewfinder.circle").font(.callout).foregroundStyle(.orange)
-            }
             Text((ir.complete ? "已核对本次暂停。" : "仅统计可读取的记录，区间可能不完整。") + "匹配消息不能代表已保存帧数或扫描质量。请在 Bambu Scan 完成并保存。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }

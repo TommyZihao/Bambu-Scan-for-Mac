@@ -31,8 +31,10 @@ struct StorageStatus: Equatable, Sendable {
 struct InputWatch {
     private var launch: Date?
     private var last: (observed: Date, frame: String, points: Int, since: Date, pointSince: Date)?
+    private(set) var stalled = false
     mutating func warning(now: Date, session: Date?, freshFrame: Bool, end: String?,
                           pointPeak: Int, finished: Bool) -> String? {
+        stalled = false
         defer { launch = session }
         guard let session, session <= now, !finished, let end else { last = nil; return nil }
         guard let old = last, launch == session,
@@ -46,7 +48,10 @@ struct InputWatch {
         last = (now, end, pointPeak, since, pointSince)
         let idle = now.timeIntervalSince(since)
         if idle > 30 { last = nil; return nil }
-        if idle >= 6 { return "至少 6 秒未见新激光帧，可能已暂停或日志延迟。请核对扫描界面。" }
+        if idle >= 6 {
+            stalled = true
+            return "已约 \(Int(idle)) 秒未见新激光帧，可能已暂停或日志延迟。请核对扫描界面。"
+        }
         if advanced && pointPeak >= 0 && now.timeIntervalSince(pointSince) >= 9 {
             return pointPeak == 0 ? "有激光帧，仍未见点云。请检查距离和标记点覆盖。" :
                 "输入仍在更新，点云峰值未增长。请核对跟踪状态和扫描范围。"

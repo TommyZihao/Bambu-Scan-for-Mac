@@ -11,6 +11,7 @@
 
 static uint64_t registry[8];
 static unsigned cursor, attached;
+static unsigned unrelated;
 static int match_error, iface_available;
 static int pause_open(useconds_t t);
 static IOCFPlugInInterface **interface_plugin;
@@ -29,7 +30,7 @@ static CFTypeRef property(io_service_t s, CFStringRef key)
 {
     assert(s > 0 && s <= attached);
     int value;
-    if (CFEqual(key, CFSTR("idVendor"))) value = 0x39ed;
+    if (CFEqual(key, CFSTR("idVendor"))) value = s == unrelated ? 1 : 0x39ed;
     else if (CFEqual(key, CFSTR("idProduct"))) value = 4;
     else if (CFEqual(key, CFSTR("kUSBSerialNumberString"))) return CFRetain(CFSTR("TEST"));
     else return NULL;
@@ -50,10 +51,21 @@ static CFTypeRef property(io_service_t s, CFStringRef key)
 #ifdef ORIGINAL
 #include "source/unixlib.c"
 #else
+static int stale_iterator;
+#define IOIteratorIsValid(it) ((it) == DEV_ITER && !stale_iterator)
+static time_t test_second;
+static int test_clock(clockid_t id, struct timespec *time)
+{
+    if (id != CLOCK_MONOTONIC || !test_second) return clock_gettime(id, time);
+    *time = (struct timespec){ .tv_sec = test_second };
+    return 0;
+}
+#define clock_gettime test_clock
 static int drain_mock(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 #define pthread_cond_timedwait drain_mock
 #include "unixlib.c"
 #undef pthread_cond_timedwait
+#undef clock_gettime
 #endif
 
 _Static_assert(BS_USB_FUNC_COUNT == 12 && BS_USB_RELEASE == 6, "macport dispatch ABI");
@@ -196,6 +208,18 @@ static int drain_mock(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct t
     return 0;
 }
 
+static void check_wait(unsigned due)
+{
+    struct bs_usb_event event = {0};
+    struct bs_usb_wait_params p = { .events = (uintptr_t)&event, .cap = 1, .timeout_ms = 1000 };
+    pthread_mutex_lock(&lock);
+    push_event(42, ST_SUCCESS, 4096);
+    pthread_mutex_unlock(&lock);
+    assert(__wine_unix_call_funcs[BS_USB_WAIT](&p) == ST_SUCCESS);
+    assert(p.count == 1 && event.cookie == 42 && !event.status && event.bytes == 4096);
+    assert(p.poll_due == due && !ev_count);
+}
+
 static void open_tests(void)
 {
     static IOUSBDeviceInterface650 dev = {
@@ -216,10 +240,56 @@ static void open_tests(void)
     ready_after = -1;
     assert(call_device(BS_USB_OPEN, 55) == ST_DEVICE_NOT_CONNECTED);
     assert(waits == 40 && closes == 1 && !devices->busy && !devices->open_count);
+    assert(!same_open_device());
     waits = 0;
     ready_after = 2;
     assert(!call_device(BS_USB_OPEN, 55));
     assert(waits == 2 && devices->open_count == 1 && devices->niface == 1);
+    for (unsigned i = 0; i < 10000; i++) assert(same_open_device());
+    attached = 2;
+    registry[1] = 97;
+    assert(!same_open_device());
+    unrelated = 2;
+    assert(same_open_device());
+    unrelated = 0;
+    attached = 1;
+    registry[0] = 97;
+    assert(!same_open_device());
+    registry[0] = UINT64_MAX;
+    assert(!same_open_device());
+    attached = 0;
+    assert(!same_open_device());
+    attached = 1;
+    registry[0] = 55;
+    match_error = 1;
+    assert(!same_open_device());
+    match_error = 0;
+    stale_iterator = 1;
+    assert(!same_open_device());
+    stale_iterator = 0;
+    published[0].retire_until = 1;
+    assert(!same_open_device());
+    published[0].retire_until = 0;
+    devices->busy = 1;
+    assert(!same_open_device());
+    devices->busy = 0;
+    assert(same_open_device());
+    test_second = 1000;
+    check_wait(0);
+    registry[0] = 99;
+    check_wait(0); /* already checked during this second */
+    test_second++;
+    check_wait(1);
+    registry[0] = 55;
+    test_second++;
+    check_wait(0);
+    test_second++;
+    stale_iterator = 1;
+    check_wait(1);
+    stale_iterator = 0;
+    test_second = 0;
+    puts("PASS BS_USB_WAIT preserved event payload and cadence across stable, replaced and invalid snapshots");
+    puts("PASS 10000 stable USB identities, unrelated device, replacement, sibling, gap, stale iterator, retirement and service failure");
     assert(!call_device(BS_USB_OPEN, 55));
     assert(!call_device(BS_USB_CLOSE, 55));
     assert(closes == 1 && devices->open_count == 1);
