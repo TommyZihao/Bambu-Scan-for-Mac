@@ -63,10 +63,13 @@ swiftc -swift-version 5 -O -warnings-as-errors src/ScanProtection.swift tests/Sc
 build/test-protection
 swiftc -swift-version 5 -O -warnings-as-errors src/LinkEvidence.swift tests/LinkEvidenceTests.swift -o build/test-link-evidence
 build/test-link-evidence
-swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,ConnectionJournal}.swift tests/ConnectionJournalTests.swift -o build/test-journal
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,WirelessTraffic,ConnectionJournal}.swift tests/ConnectionJournalTests.swift -o build/test-journal
 build/test-journal
 swiftc -swift-version 5 -O -warnings-as-errors src/WiFiActivity.swift tests/WiFiActivityTests.swift -o build/test-wifi-activity
 build/test-wifi-activity
+swiftc -swift-version 5 -O -warnings-as-errors src/WirelessTraffic.swift tests/WirelessTrafficTests.swift -o build/test-wireless-traffic
+build/test-wireless-traffic
+if [[ -n "${S1_MACPORT_SOURCE:-}" ]]; then ./bridge/wireless/test.sh "$S1_MACPORT_SOURCE"; fi
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/InfraredTests.swift -o build/test-infrared
 build/test-infrared
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/ScanRoundsTests.swift -o build/test-rounds

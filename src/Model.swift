@@ -24,6 +24,10 @@ final class ScanModel: ObservableObject {
     @Published private(set) var flowWarning: String?
     @Published private(set) var flowStatus: String?
     @Published private(set) var connection: ConnectionSnapshot?
+    @Published private(set) var onlineAtPause = false
+    private var recovery = WirelessRecovery()
+    private let traffic = WirelessTraffic()
+    private var journalGeneration = 0
     @Published private(set) var wifiStatus = WiFiActivity.Status.off
     private let wifiObserver = WiFiObserver()
     private var dashboardOpen = false
@@ -94,7 +98,7 @@ final class ScanModel: ObservableObject {
 
     private func updateWiFiStatus() {
         let enabled = dashboardOpen && connection?.usb == .missing &&
-            (wantsConnection || (running && link == .online && connection?.evidence.wirelessHandshake == true))
+            (journal.recording || wantsConnection || (running && link == .online && connection?.evidence.wirelessHandshake == true))
         let status = wifiObserver.update(enabled: enabled)
         if status != wifiStatus { wifiStatus = status }
     }
@@ -106,14 +110,22 @@ final class ScanModel: ObservableObject {
 
     private func stopWiFiObservation() {
         wifiStatus = wifiObserver.update(enabled: false)
+        recovery = WirelessRecovery()
+        onlineAtPause = false
+        let sampler = traffic
+        polling.async { sampler.reset() }
     }
 
     func toggleJournal() {
+        journalGeneration &+= 1
+        let sampler = traffic
+        polling.async { sampler.reset() }
         if journal.recording { journal.stop() }
         else {
             journal.begin()
             refresh(full:false)
         }
+        updateWiFiStatus()
     }
 
     var setup: Bool { mac == nil || !installed }
@@ -138,6 +150,8 @@ final class ScanModel: ObservableObject {
         session = launch
         let monitor = self.monitor, links = self.links, backup = ProjectBackup.root(in: Runtime.support)
         let details = wantsConnection || journal.recording
+        let sampler = traffic, recording = journal.recording, generation = journalGeneration
+        let observeWireless = dashboardOpen
         let irMonitor = self.irMonitor
         let verifyIdle = reconnect.isArmed && launch == nil
         polling.async {
@@ -146,11 +160,19 @@ final class ScanModel: ObservableObject {
             let recommended = full ? Diagnostics.recommended(mac: mac) : nil
             let device = Device.inspect()
             let now = Date()
-            let observation = links.observation(base: Runtime.base, since: launch, usbID: device.attachment, now: now, force: force)
+            let observation = links.observationWithPause(base: Runtime.base, since: launch, usbID: device.attachment, now: now, force: force)
             let link = observation.state
             // Keep the header consistent across tabs when the toolbar is online without USB.
             let needEvidence = details || (link == .online && device.attachment == nil)
             let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now) : LinkEvidence()
+            let receive: WirelessTraffic.State?
+            if observeWireless && device.description == "未检测到有线 S1" &&
+                (recording || (link == .online && evidence.wirelessHandshake)) {
+                receive = sampler.sample().state
+            } else {
+                sampler.reset()
+                receive = nil
+            }
             let hints = details && link != .online
                 ? Diagnostics.recentHints(base: Runtime.base, since: observation.since, now: now) : Diagnostics.Hints()
             let storage = StorageStatus(bytes: Runtime.free)
@@ -205,14 +227,7 @@ final class ScanModel: ObservableObject {
                     usbID: device.attachment, online: link == .online)
                 self.retrySeconds = self.grace.remaining(now: sampled)
                 if self.waitingForHandshake { self.link = .waiting }
-                if needEvidence {
-                    let snapshot = ConnectionSnapshot(device: current.description, link: self.link, evidence: evidence, hints: hints)
-                    self.connection = snapshot
-                    if self.journal.recording { self.journal.observe(snapshot) }
-                } else {
-                    self.connection = nil
-                }
-                self.updateWiFiStatus()
+                self.onlineAtPause = self.link == .unknown && observation.pauseOnlineAt != nil
                 self.storage = storage
                 let previouslyIR = self.showingInfrared
                 let previouslyCombined = self.infrared?.combined
@@ -245,6 +260,22 @@ final class ScanModel: ObservableObject {
                 } else {
                     self.flowStatus = self.watch.stalled ? "未见新激光帧" : nil
                 }
+                var snapshot = ConnectionSnapshot(device: current.description, link: self.link, evidence: evidence, hints: hints)
+                let stalled = usingIR
+                    ? currentIR?.state == .scanning && (currentIR?.silentSeconds ?? 0) >= 5
+                    : self.watch.stalled
+                let scanning = usingIR ? currentIR?.state == .scanning :
+                    !blue.historyOnly && !finished && (stats?.frames ?? 0) > 0
+                if self.dashboardOpen {
+                    snapshot.wirelessPhase = self.recovery.observe(snapshot, session: observation.since,
+                                                                   scanning: scanning, stalled: stalled)
+                    if self.journalGeneration == generation { snapshot.traffic = receive }
+                }
+                self.connection = needEvidence || snapshot.wirelessPhase != nil ? snapshot : nil
+                if recording && self.journal.recording && self.journalGeneration == generation {
+                    self.journal.observe(snapshot)
+                }
+                self.updateWiFiStatus()
                 if self.wantsQuality { self.loadQuality(force: false) }
                 if live != self.live { self.live = live }
                 self.backupFolder = folder

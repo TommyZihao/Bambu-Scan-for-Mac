@@ -40,11 +40,26 @@ struct Dashboard: View {
     @State private var confirmRepair = false
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
+        if let phase = model.connection?.wirelessPhase { return phase.rawValue }
+        if model.link == .unknown, model.onlineAtPause { return "暂停时在线 · 当前状态待确认" }
         if model.link == .online, let status = model.flowStatus { return "已握手 · " + status }
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true { return "无线握手已确认" }
         return model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
     }
     private var linkAdvice: String {
+        if let phase = model.connection?.wirelessPhase {
+            switch phase {
+            case .waiting:
+                return "若正在扫描，请先确认暂停并保存项目。Bambu Scan 通常会自动重试。准备继续无线扫描时，请保持热点连接，先别反复点连接。"
+            case .prolonged:
+                return "约 90 秒内仍未确认恢复。请保存项目，再核对 Mac 当前连接的热点和 S1 无线模式。长扫建议改用 USB 3 直连。"
+            case .silent:
+                return "扫描结果暂停更新。请核对预览和点云，若持续不动，点一次暂停并等待确认。保存前请保持热点连接。"
+            }
+        }
+        if model.link == .unknown, model.onlineAtPause {
+            return "最近一次暂停成功时设备在线。当前连接状态还待确认，请在 Bambu Scan 核对并保存项目。"
+        }
         if model.link == .online, model.flowStatus != nil {
             return "握手已完成，扫描数据仍需单独核对。请先在 Bambu Scan 确认预览、点云和暂停状态，避免直接拔线。"
         }
@@ -77,6 +92,10 @@ struct Dashboard: View {
     private let update = Timer.publish(every:3,on:.main,in:.common).autoconnect()
     var body: some View {
         VStack(spacing:14) {
+            #if S1_WIRELESS_LAB
+            Label("无线实验版 · 与正式版共用项目，请勿同时打开两个扫描程序", systemImage:"wifi")
+                .font(.callout).foregroundStyle(.orange)
+            #endif
             HStack(spacing:12) {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
@@ -306,6 +325,12 @@ struct Dashboard: View {
                 Grid(alignment:.leading, horizontalSpacing:22, verticalSpacing:9) {
                     GridRow { Text("Mac 识别").foregroundStyle(.secondary); Text(model.device) }
                     GridRow { Text("无线搜索").foregroundStyle(.secondary); Text(s.search) }
+                    if let traffic = s.traffic {
+                        GridRow {
+                            Text("整机 Wi-Fi 接收").foregroundStyle(.secondary)
+                            Text(traffic.rawValue).foregroundStyle(traffic == .receiveErrors ? .orange : Color.primary)
+                        }
+                    }
                     if model.wifiStatus != .off {
                         GridRow {
                             Text("系统 Wi-Fi 列表").foregroundStyle(.secondary)
@@ -325,7 +350,7 @@ struct Dashboard: View {
                 }.font(.body).fixedSize(horizontal:false,vertical:true)
                 Divider()
                 Text(linkAdvice).font(.callout)
-                Text("连接信息来自近期日志，旧失败可能已恢复。助手只观察系统 Wi-Fi 列表的更新时间，不主动搜网或读取网络名称。")
+                Text("连接信息来自近期日志，旧失败可能已恢复。无线握手确认或记录期间会统计整张网卡的接收情况，包含其他应用。助手不主动搜网，不读取网络名称或密码。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             } else { ProgressView("正在读取本次连接状态…").controlSize(.small) }
         }

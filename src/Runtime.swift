@@ -68,7 +68,11 @@ enum Runtime {
         }
     }
     static var hasEXE: Bool {fm.fileExists(atPath: exe.path)}
-    static var activeApp: NSRunningApplication? {NSRunningApplication.runningApplications(withBundleIdentifier:"io.github.bambus1.macport").first}
+    static var activeApp: NSRunningApplication? {
+        // The optional WLAN lab and stock launcher share the Wine prefix.
+        NSRunningApplication.runningApplications(withBundleIdentifier:"io.github.bambus1.macport").first ??
+        NSRunningApplication.runningApplications(withBundleIdentifier:"io.github.tommyzihao.s1scanhelper.wlanlab.host").first
+    }
     static var isRunning: Bool {activeApp != nil}
     // LaunchServices can return an app with no launchDate when its executable
     // was invoked directly. Only trust a kernel start time for this live PID.

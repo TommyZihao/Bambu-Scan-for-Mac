@@ -12,6 +12,14 @@ enum Launcher {
             done(HelperFailure("尚未确认旧的扫描进程已退出，请稍后刷新再启动。"))
             return
         }
+        #if S1_WIRELESS_LAB
+        // checkLaunch has already verified the upstream app and runtime.
+        // The lab build separately pins its sibling launcher at build time.
+        guard let url = WirelessLab.verifiedHost() else {
+            done(HelperFailure("无线测试副本未通过校验，未启动。"))
+            return
+        }
+        #endif
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false
@@ -76,6 +84,10 @@ enum Launcher {
             print("Rosetta=\(Runtime.rosetta) macport=\(mac != nil) exe=\(Runtime.hasEXE) running=\(Runtime.isRunning) bridge=\(Runtime.verifiedBridge(in:Runtime.root))")
             guard let mac else {throw HelperFailure("缺少匹配的兼容层。")}
             if args[1] == "--check" {
+                #if S1_WIRELESS_LAB
+                guard WirelessLab.verifiedHost() != nil else { throw HelperFailure("无线测试副本未通过校验。") }
+                print("无线测试启动器校验通过。")
+                #endif
                 try Runtime.ensurePrerequisites(0)
                 guard Runtime.hasEXE,try Runtime.checksum(Runtime.exe) == Runtime.appDigest else {throw HelperFailure("拓竹软件版本不匹配。")}
                 exit(0)

@@ -71,6 +71,7 @@ enum LinkState: String {
     case unknown = "等待状态更新"
 
     fileprivate static let marker = Data("[DeviceHomeSync] toolbar device status changed:".utf8)
+    fileprivate static let pauseMarker = Data("Async scan pause finished:".utf8)
     private static let clock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -113,13 +114,52 @@ enum LinkState: String {
         default: return .unknown
         }
     }
+
+    // This is a historical UI hint only. Never return .online from a pause.
+    // Only inspect complete rows in the bounded, freshly read end of the log.
+    fileprivate static func pausedOnline(in data: Data, since: Date, now: Date) -> Date? {
+        guard data.last == 10, let hit = data.range(of: pauseMarker, options: .backwards) else { return nil }
+        let start = data[..<hit.lowerBound].lastIndex(of: 10).map { $0 + 1 } ?? data.startIndex
+        let rows = data[start...].split(separator: 10, omittingEmptySubsequences: false).dropLast()
+        let header = #"^\[([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3})\] \[info\] \[[0-9]{1,10}\] \["#
+        let callback = header + #"SubWinTools\.cpp:SlotPauseScanTaskFinished:[0-9]{1,6}\] Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false\z"#
+        let update = header + #"[A-Za-z0-9_]+\.cpp:[A-Za-z0-9_]+:[0-9]{1,6}\] [^\x00\r\n]+\z"#
+        // Normal battery, rendering and project property updates may follow the
+        // callback. A connection, scan or project transition ends this hint.
+        let invalidator = #"(?i)offline|connect|device[_ ]?online|OnDeivceStatus|DeviceHomeSync|online\s*=|blocked\s*="#
+            + #"|fail|error|timeout|scan[_ ](?:status|mode)|SetScanStatus|light_source_mode|Async scan pause"#
+            + #"|(?:start|resume|begin|stop|finish|end|reset|cancel|new)[_ ]?scan"#
+            + #"|(?:create|new|open|close|load|switch|select|activate|change|remove|import|delete)(?:[_ ]?(?:current|active))?[_ ]?project"#
+            + #"|set[_ ]?(?:current|active)[_ ]?project|project[_ ]?(?:chang|switch|clos|open|load|creat|remov|delet)"#
+        var pause: Date?
+        var last = since
+        for row in rows {
+            let bytes = row.last == 13 ? row.dropLast() : row
+            guard bytes.count <= 4096, let line = String(data: bytes, encoding: .utf8),
+                  line.range(of: pause == nil ? callback : update, options: .regularExpression) != nil else { return nil }
+            let token = String(line.dropFirst().prefix(23))
+            guard let stamp = clock.date(from: token), clock.string(from: stamp) == token,
+                  stamp >= last, stamp <= now else { return nil }
+            if pause == nil {
+                guard now.timeIntervalSince(stamp) <= 30 else { return nil }
+                // Reject a delayed older callback logged after a newer event.
+                let key = bytes.prefix(24)
+                for previous in data[..<start].split(separator: 10)
+                    where previous.first == 91 && previous.count >= 25 && previous[previous.startIndex + 24] == 93 {
+                    if key.lexicographicallyPrecedes(previous.prefix(24)) { return nil }
+                }
+                pause = stamp
+            } else if line.range(of: invalidator, options: .regularExpression) != nil { return nil }
+            last = stamp
+        }
+        return pause
+    }
 }
 
 /// Cache only a search with no complete status record. Every online/offline
 /// result must come from bytes read this poll, within the original 4 MiB window.
 final class LinkMonitor: @unchecked Sendable {
     private let lock = NSLock()
-    private let overlap = 4096
     private let onRead: ((Int) -> Void)?
     private var empty: Checkpoint?
     private var attachment: Attachment?
@@ -132,6 +172,7 @@ final class LinkMonitor: @unchecked Sendable {
         let id: UInt64?
         let checked: Date
         let since: Date
+        let pauseSince: Date
     }
 
     private struct Checkpoint {
@@ -139,6 +180,7 @@ final class LinkMonitor: @unchecked Sendable {
         let launch: Date
         let info: stat
         let fingerprint: Int
+        let overlap: Int
         let skips: Int
     }
 
@@ -176,30 +218,52 @@ final class LinkMonitor: @unchecked Sendable {
     // accidentally associate an old connection error with a new attachment.
     func observation(base: URL, since launch: Date?, usbID: UInt64?, now: Date = Date(),
                      force: Bool = false) -> (state: LinkState, since: Date?) {
+        let result = observe(base: base, since: launch, usbID: usbID, now: now, force: force, includePause: false)
+        return (result.state, result.since)
+    }
+
+    /// Only the UI may use pauseOnlineAt, as "online at pause". It identifies
+    /// neither a current connection nor its transport. Actions must use state.
+    func observationWithPause(base: URL, since launch: Date?, usbID: UInt64?, now: Date = Date(),
+                              force: Bool = false) -> (state: LinkState, since: Date?, pauseOnlineAt: Date?) {
+        observe(base: base, since: launch, usbID: usbID, now: now, force: force, includePause: true)
+    }
+
+    private func observe(base: URL, since launch: Date?, usbID: UInt64?, now: Date, force: Bool,
+                         includePause: Bool) -> (state: LinkState, since: Date?, pauseOnlineAt: Date?) {
         lock.lock()
         defer { lock.unlock() }
         guard let launch else {
             attachment = nil
             empty = nil
-            return (.idle, nil)
+            return (.idle, nil, nil)
         }
-        guard now.timeIntervalSince(launch).isFinite, now >= launch else { return (.unknown, nil) }
+        guard now.timeIntervalSince(launch).isFinite, now >= launch else { return (.unknown, nil, nil) }
         var since = launch
+        var pauseSince = launch
         if let previous = attachment, previous.base == base, previous.launch == launch {
-            guard now >= previous.checked else { return (.unknown, nil) }
+            guard now >= previous.checked else { return (.unknown, nil, nil) }
             since = previous.since
+            pauseSince = previous.pauseSince
             if previous.id != usbID {
                 // Equal timestamps can describe the row already read for the
                 // previous attachment. Require a strictly newer status record.
                 since = Date(timeIntervalSinceReferenceDate: previous.checked.timeIntervalSinceReferenceDate.nextUp)
+                pauseSince = since
             }
         }
-        attachment = Attachment(base: base, launch: launch, id: usbID, checked: now, since: since)
-        return (snapshot(base: base, since: since, through: now, force: force, canRetry: true), since)
+        var hint: Date?
+        let state = snapshot(base: base, since: since, through: now, force: force, canRetry: true,
+                             pauseSince: includePause ? pauseSince : nil) { hint = $0 }
+        // Keep a rejection boundary only. Truncating away a disconnect or
+        // damaged row must not bring a previously rejected pause back to life.
+        pauseSince = hint ?? Date(timeIntervalSinceReferenceDate: now.timeIntervalSinceReferenceDate.nextUp)
+        attachment = Attachment(base: base, launch: launch, id: usbID, checked: now, since: since, pauseSince: pauseSince)
+        return (state, since, hint)
     }
 
     private func snapshot(base: URL, since launch: Date?, through now: Date,
-                          force: Bool, canRetry: Bool) -> LinkState {
+                          force: Bool, canRetry: Bool, pauseSince: Date? = nil, onPause: ((Date) -> Void)? = nil) -> LinkState {
         let previous = force ? nil : empty
         empty = nil
         guard let launch else { return .idle }
@@ -218,6 +282,9 @@ final class LinkMonitor: @unchecked Sendable {
         var offset = Int(info.st_size)
         var floor = max(0, offset - (4 << 20))
         var boundary: Int?
+        let overlap = previous?.overlap ?? 4096
+        var nextOverlap = 4096
+        var pauseRows = Data()
         // Bound missed records even if a truncate/regrow preserves the exact
         // overlap. At the normal polling interval recheck about once a minute.
         if let previous, previous.file == file, previous.launch == launch, previous.skips < 20,
@@ -238,10 +305,20 @@ final class LinkMonitor: @unchecked Sendable {
             let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
             guard n == count else { return .unknown }
             onRead?(n)
-            if offset + count == info.st_size && count >= overlap {
-                let suffix = data.suffix(overlap)
+            if offset + count == info.st_size {
+                if pauseSince != nil {
+                    let clip = data.suffix(32 << 10)
+                    if clip.range(of: LinkState.pauseMarker) != nil {
+                        let begin = clip.count == info.st_size ? clip.startIndex :
+                            (clip.firstIndex(of: 10).map { $0 + 1 } ?? clip.endIndex)
+                        pauseRows = clip[begin...]
+                        // Keep the candidate within the next anchored read.
+                        nextOverlap = 32 << 10
+                    }
+                }
+                let suffix = data.suffix(nextOverlap)
                 // Re-read at least one newline before any split, unfinished line.
-                if suffix.contains(10) { tail = fingerprint(suffix) }
+                if suffix.count == nextOverlap && suffix.contains(10) { tail = fingerprint(suffix) }
             }
             if offset == boundary {
                 if let previous, fingerprint(data.prefix(overlap)) == previous.fingerprint {
@@ -263,6 +340,11 @@ final class LinkMonitor: @unchecked Sendable {
                 fragment.append(10) // A marker split at the seam still sees an overlong row.
             }
         }
+        // Revalidate the snapshot after parsing, before publishing any hint.
+        var pause: Date?
+        if result == nil, let pauseSince, !pauseRows.isEmpty {
+            pause = LinkState.pausedOnline(in: pauseRows, since: pauseSince, now: now)
+        }
         var current = stat()
         guard file.path == file.resolvingSymlinksInPath().path,
               lstat(file.path, &current) == 0, current.st_mode & S_IFMT == S_IFREG,
@@ -275,8 +357,9 @@ final class LinkMonitor: @unchecked Sendable {
             return snapshot(base: base, since: launch, through: now, force: true, canRetry: false)
         }
         if let tail {
-            empty = Checkpoint(file: file, launch: launch, info: info, fingerprint: tail, skips: skips)
+            empty = Checkpoint(file: file, launch: launch, info: info, fingerprint: tail, overlap: nextOverlap, skips: skips)
         }
+        if info.st_size == current.st_size, let pause { onPause?(pause) }
         return .unknown
     }
 }

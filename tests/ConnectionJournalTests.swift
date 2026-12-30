@@ -21,6 +21,40 @@ enum Test {
         precondition(!checked(.offline).evidence.wirelessHandshake)
         precondition(!checked(.online, "S1 已接入 USB").evidence.wirelessHandshake)
         precondition(!checked(.online, "USB 状态未知").evidence.wirelessHandshake)
+        let air = checked(.online), lost = checked(.offline), unknown = checked(.unknown)
+        let first = Date(timeIntervalSince1970: 1234), second = first.addingTimeInterval(120)
+        var recovery = WirelessRecovery()
+        func phase(_ value: ConnectionSnapshot, _ when: Double, scanning: Bool = true, stalled: Bool = false,
+                   session: Date? = first) -> WirelessRecovery.Phase? {
+            recovery.observe(value, session:session, scanning:scanning, stalled:stalled, now:when)
+        }
+        precondition(phase(lost, 0) == nil && phase(noUSB, 1, stalled:true) == nil && phase(lost, 2) == nil)
+        precondition(phase(air, 3, stalled:true) == .silent && phase(air, 6) == nil)
+        precondition(phase(unknown, 9) == nil && phase(lost, 12) == .waiting)
+        for time in stride(from: 15.0, through: 99.0, by: 3) { precondition(phase(lost, time) == .waiting) }
+        precondition(phase(lost, 102) == .prolonged && phase(air, 105) == nil)
+        precondition(phase(lost, 108) == .waiting && phase(lost, 109, session:second) == nil)
+        precondition(phase(air, 110) == nil && phase(online, 111) == nil && phase(lost,112) == nil)
+        precondition(phase(air, 113) == nil && phase(lost, 110) == nil)
+        precondition(phase(air, 114) == nil && phase(lost, 130) == nil)
+        precondition(phase(air, 131) == nil && phase(unknown, 132) == nil && phase(unknown, 141) == nil && phase(lost, 144) == nil)
+        precondition(phase(air, 145) == nil && phase(noUSB, 146) == nil && phase(lost, 147) == nil)
+        precondition(phase(air, 150) == nil && phase(air, 153, scanning:false, stalled:true) == nil)
+        precondition(phase(lost, 156, scanning:false) == nil)
+        precondition(phase(air, 159) == nil && phase(lost, 162, scanning:false) == .waiting)
+        var journalWithTraffic = ConnectionJournal()
+        journalWithTraffic.begin(now:0)
+        var sample = air
+        sample.traffic = .active
+        journalWithTraffic.observe(sample, now:1)
+        journalWithTraffic.observe(sample, now:2)
+        sample.traffic = .low
+        journalWithTraffic.observe(sample, now:3)
+        sample.wirelessPhase = .silent
+        journalWithTraffic.observe(sample, now:4)
+        precondition(journalWithTraffic.events.count == 3 && journalWithTraffic.report.contains("整张网卡"))
+        precondition(journalWithTraffic.report.contains("停更") && !journalWithTraffic.report.contains("private"))
+        print("PASS wireless drop, silence, retry guidance, reset and qualitative receive bands")
         wifi.connected = false
         precondition(!checked(.online).evidence.wirelessHandshake)
         precondition(offline.evidence.firmware == nil && offline.error == .wired)

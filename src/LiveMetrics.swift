@@ -58,6 +58,10 @@ struct LiveMetrics: Sendable, Equatable {
             // identifies the dedicated runtime even for services reparented to init.
             let bundle = "/Applications/Bambu Scan (macport).app/Contents"
             let launcherPath = "/MacOS/BambuScanLauncher"
+            var launchers = [bundle + launcherPath, home + bundle + launcherPath]
+            #if S1_WIRELESS_LAB
+            launchers.append(WirelessLab.host.appendingPathComponent("Contents").path + launcherPath)
+            #endif
             let helper = home + "/Library/Application Support/S1ScanHelper/macport-0.1.2-"
             // One launcher can spawn several namesake processes. Keep the oldest
             // as the sampling anchor even if the kernel changes enumeration order.
@@ -66,7 +70,7 @@ struct LiveMetrics: Sendable, Equatable {
             for app in applications {
                 guard let launcher = processes.first(where: {
                     $0.pid == app.parent && $0.name == "BambuScanLauncher" && $0.birth <= app.birth &&
-                    ($0.path == bundle + launcherPath || $0.path == home + bundle + launcherPath)
+                    launchers.contains($0.path)
                 }) else { continue }
                 let contents = String(launcher.path.dropLast(launcherPath.count))
                 let loaders = ["/lib/wine/x86_64-unix/wine", "/bin/wine"]

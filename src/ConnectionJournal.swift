@@ -1,5 +1,48 @@
 import Foundation
 
+/// Advisory only. The scanner already retries on its own. No additional
+/// network requests, scheduled launches or automatic changes to the project.
+struct WirelessRecovery {
+    enum Phase: String {
+        case silent = "无线握手已确认 · 扫描结果停更"
+        case waiting = "无线已离线 · 等待软件重试"
+        case prolonged = "无线仍未恢复"
+    }
+
+    private var session: Date?
+    private var checked, activeWireless, lost: TimeInterval?
+
+    mutating func observe(_ snapshot: ConnectionSnapshot, session: Date?, scanning: Bool, stalled: Bool,
+                          now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Phase? {
+        guard session != nil, snapshot.usb == .missing, snapshot.link != .idle,
+              snapshot.link != .waiting, now.isFinite else { self = Self(); return nil }
+        if self.session != session || checked.map({ !(0...12).contains(now - $0) }) == true {
+            self = Self()
+        }
+        self.session = session
+        checked = now
+        if snapshot.link == .online {
+            lost = nil
+            // A normal pause or return to the home page disarms the alert.
+            // People routinely leave the hotspot after saving a scan.
+            guard scanning else { activeWireless = nil; return nil }
+            if snapshot.evidence.wirelessHandshake {
+                activeWireless = now
+                return stalled ? .silent : nil
+            }
+            if snapshot.evidence.connected == true { activeWireless = nil }
+            return nil
+        }
+        // An unreadable or rotated log is never evidence of a disconnect.
+        guard snapshot.link == .offline else { return nil }
+        if let activeWireless, (0...12).contains(now - activeWireless), lost == nil { lost = now }
+        guard let lost else { return nil }
+        // Last observed built-in retry was ~72 s. This is an advice window,
+        // not a claim that Bambu Scan retries for exactly this duration.
+        return now - lost < 90 ? .waiting : .prolonged
+    }
+}
+
 /// Never retain free-form logs, network names, addresses, IDs, or wall-clock time.
 struct ConnectionSnapshot: Equatable {
     enum USB: String { case attached = "USB 已接入", missing = "未见有线 S1", unknown = "USB 未知" }
@@ -8,6 +51,8 @@ struct ConnectionSnapshot: Equatable {
     let discovery: Diagnostics.Discovery?
     let error: Diagnostics.ConnectionError?
     let evidence: LinkEvidence
+    var traffic: WirelessTraffic.State?
+    var wirelessPhase: WirelessRecovery.Phase?
 
     init(device: String, link: LinkState, evidence: LinkEvidence, hints: Diagnostics.Hints) {
         usb = device.hasPrefix("S1") ? .attached : device == "未检测到有线 S1" ? .missing : .unknown
@@ -60,8 +105,9 @@ struct ConnectionSnapshot: Equatable {
         return "固件" + label(evidence.firmware) + " · 许可" + label(evidence.license) + blocked
     }
     var summary: String {
-        [usb.rawValue, link.rawValue, search, handshake, "失败记录 \(evidence.failedAttempts)", checks]
-            .joined(separator: " / ")
+        let linkFields = [usb.rawValue, link.rawValue, search, handshake, "失败记录 \(evidence.failedAttempts)", checks]
+        let detail = [wirelessPhase?.rawValue, traffic?.rawValue].compactMap { $0 }
+        return (linkFields + detail).joined(separator: " / ")
     }
 }
 
@@ -98,6 +144,8 @@ struct ConnectionJournal {
     }
     var report: String {
         let header = "S1 连接状态变化 · 采样跨度 \(elapsed) 秒\n只记录观察到的状态，未确认实际网络路径。失败记录来自近期日志，可能随日志轮换减少。\n"
-        return header + events.map(\.text).joined(separator: "\n") + "\n"
+        let note = events.contains(where: { $0.snapshot.traffic != nil })
+            ? "Wi-Fi 接收档位是整张网卡的统计，包含其他应用，不能据此判断 S1 丢包或断线。\n" : ""
+        return header + note + events.map(\.text).joined(separator: "\n") + "\n"
     }
 }
