@@ -42,10 +42,10 @@ enum Device {
                 return "USB 速率偏低，请用原装线直连 USB 3 接口。"
             }
         } else if status != "S1 已接入 USB" {
-            return "可离线处理项目。也可在 Bambu Scan 中选择无线连接。"
+            return "可离线处理。推荐 USB 3 直连，无线连接属实验性功能。"
         }
         switch link {
-        case .online: return "设备已握手，可以开始扫描。"
+        case .online: return "软件已握手，请在 Bambu Scan 核对设备和预览。"
         case .idle: return "已接入 USB，请启动 Bambu Scan。"
         case .offline: return "请确认 S1 已开机，并检查数据线。"
         default: return "已接入 USB，正在等待设备握手。"

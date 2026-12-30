@@ -37,7 +37,9 @@ private enum ReconnectTests {
             grace.waiting(now: instant(t), session: app, usbID: id, online: online)
         }
         check(!waiting(0, nil) && waiting(1) && waiting(6), "expected a bounded retry after attach")
+        check(grace.remaining(now: instant(6)) == 35, "incorrect remaining grace")
         check(!waiting(7, device, true) && !waiting(8), "new failure hidden after a successful handshake")
+        check(grace.remaining(now: instant(8)) == 0, "stale grace after online")
         check(waiting(9, 100) && waiting(42, 100) && waiting(48.9, 100), "cold retry ended too early")
         check(!waiting(49, 100) && !waiting(51, 100), "timeout restarted without a new attachment")
         check(!waiting(52, 100, false, nil) && waiting(53, 100, false, instant(53)), "restart failed to refresh grace")

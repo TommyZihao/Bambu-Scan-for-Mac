@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// Synchronous. Call from a background queue after pausing or finishing a scan.
 enum ProjectBackup {
@@ -9,15 +10,29 @@ enum ProjectBackup {
         let bytes: Int64
     }
 
+    struct Verification {
+        /// False means the files were readable, but there was no historical checksum.
+        let verified: Bool
+        let bytes: Int64
+        let files: Int
+    }
+
     static let automaticLimit: Int64 = 20_000_000_000
     private static let folderName = "S1ScanBackups"
+    private static let receiptName = ".s1-backup.sha256"
+    private static let receiptTag = "-sha256"
+    private static let receiptPrefix = "S1-backup-v1 SHA256 "
+    private static let receiptSize = Int64(receiptPrefix.utf8.count + 64 + 1)
+    // Reject concurrent jobs even when initiated by different UI entry points.
+    // Nonblocking directory locks below also protect against another process.
+    private static let job = NSLock()
 
     static func root(in support: URL) -> URL {
         support.appendingPathComponent(folderName, isDirectory: true)
     }
 
     enum Failure: LocalizedError {
-        case empty, invalidProject, missingExports, unsafe, changed, full, limit, busy, io
+        case empty, invalidProject, missingExports, unsafe, changed, full, limit, busy, io, integrity
 
         var errorDescription: String? {
             switch self {
@@ -30,6 +45,7 @@ enum ProjectBackup {
             case .limit: return "本次备份将超过 20 GB 自动备份上限。已有副本已保留，可手动整理或手动备份。"
             case .busy: return "另一个备份任务正在运行。"
             case .io: return "无法完成项目备份。请检查文件权限和磁盘状态。"
+            case .integrity: return "完整性校验失败。副本与原件不一致，或备份校验单缺失、损坏。请保留原件，选择其他备份或重新备份。"
             }
         }
     }
@@ -129,6 +145,9 @@ enum ProjectBackup {
         for name in try names(fd) {
             let path = prefix + name
             let info = try stamp(fd, name)
+            // Finder creates this on browsing. Stamp first so links and special
+            // files remain unsafe, and a directory with this name is still data.
+            if !info.directory && name == ".DS_Store" { continue }
             items.append(Item(path: path, info: info))
             if info.directory {
                 let child = try directory(fd, name)
@@ -203,31 +222,99 @@ enum ProjectBackup {
         return fd
     }
 
-    // Compare only when the previous snapshot has the exact same file list and sizes.
-    // A same-size edit with a restored modification date must still produce a new copy.
-    private static func equal(_ src: Int32, _ items: [Item], _ dst: Int32) throws -> Bool {
-        let old = try tree(dst)
-        guard old.count == items.count, zip(items, old).allSatisfy({
-            $0.path == $1.path && $0.info.directory == $1.info.directory && $0.info.bytes == $1.info.bytes
-        }) else { return false }
+    private static func readExactly(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) throws {
+        var offset = 0
+        while offset < count {
+            let n = read(fd, buffer + offset, count - offset)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw n == 0 ? Failure.changed : problem() }
+            offset += n
+        }
+    }
+
+    // Hash a deterministic, length-framed tree (including empty directories). When
+    // copying, compare every byte against the other descriptor in the same pass.
+    // A stored checksum never substitutes for reading the actual replica.
+    private static func checksum(_ src: Int32, _ items: [Item],
+                                 comparing dst: Int32? = nil, with other: [Item] = []) throws -> Data {
+        if dst != nil {
+            guard other.count == items.count, zip(items, other).allSatisfy({
+                $0.path.utf8.elementsEqual($1.path.utf8) && $0.info.directory == $1.info.directory &&
+                $0.info.bytes == $1.info.bytes
+            }) else { throw Failure.integrity }
+        }
+        var hash = SHA256()
+        hash.update(data: Data(receiptPrefix.utf8))
         let block = 1 << 20
         let a = UnsafeMutableRawPointer.allocate(byteCount: block, alignment: 16)
-        let b = UnsafeMutableRawPointer.allocate(byteCount: block, alignment: 16)
-        defer { a.deallocate(); b.deallocate() }
-        for (item, previous) in zip(items, old) where !item.info.directory {
+        let b = dst.map { _ in UnsafeMutableRawPointer.allocate(byteCount: block, alignment: 16) }
+        defer { a.deallocate(); b?.deallocate() }
+        for (index, item) in items.enumerated() {
+            let path = Data(item.path.utf8)
+            let header = [UInt64(item.info.directory ? 1 : 0).bigEndian, UInt64(path.count).bigEndian,
+                          UInt64(item.info.bytes).bigEndian]
+            header.withUnsafeBytes { hash.update(bufferPointer: $0) }
+            hash.update(data: path)
+            if item.info.directory { continue }
             let x = try openFile(src, item)
             defer { close(x) }
-            let y = try openFile(dst, previous)
-            defer { close(y) }
+            let y = try dst.map { try openFile($0, other[index]) }
+            defer { if let y { close(y) } }
             var remaining = item.info.bytes
             while remaining > 0 {
                 let count = min(Int(remaining), block)
-                guard read(x, a, count) == count, read(y, b, count) == count else { throw Failure.changed }
-                guard memcmp(a, b, count) == 0 else { return false }
+                try readExactly(x, a, count)
+                if let y, let b {
+                    try readExactly(y, b, count)
+                    guard memcmp(a, b, count) == 0 else { throw Failure.integrity }
+                }
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: a, count: count))
                 remaining -= Int64(count)
             }
         }
-        return try tree(dst) == old
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return Data((receiptPrefix + digest + "\n").utf8)
+    }
+
+    private struct Receipt: Equatable {
+        let data: Data
+        let info: Stamp
+    }
+
+    // The checksum sits beside the project directory so the Bambu tree is untouched.
+    // A marked snapshot must never silently downgrade to a legacy backup.
+    private static func receipt(for project: Int32, container: String) throws -> Receipt? {
+        let parent = try directory(project, "..")
+        defer { close(parent) }
+        var s = stat()
+        guard fstatat(parent, receiptName, &s, AT_SYMLINK_NOFOLLOW_ANY) == 0 else {
+            guard errno == ENOENT else { throw problem() }
+            if container.lowercased().hasSuffix(receiptTag) { throw Failure.integrity }
+            return nil
+        }
+        let info = try Stamp(s)
+        guard info.bytes == receiptSize else { throw Failure.integrity }
+        let input = try openFile(parent, Item(path: receiptName, info: info))
+        defer { close(input) }
+        var data = Data(count: Int(receiptSize))
+        try data.withUnsafeMutableBytes { bytes in try readExactly(input, bytes.baseAddress!, bytes.count) }
+        return Receipt(data: data, info: info)
+    }
+
+    private static func writeReceipt(_ data: Data, to parent: Int32) throws {
+        let output = openat(parent, receiptName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY, 0o600)
+        guard output >= 0 else { throw problem() }
+        defer { close(output) }
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let n = write(output, bytes.baseAddress! + offset, bytes.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw problem() }
+                offset += n
+            }
+        }
+        guard fchmod(output, 0o600) == 0 else { throw problem() }
     }
 
     private static func copyItem(_ item: Item, _ src: Int32, _ dst: Int32) throws {
@@ -284,7 +371,10 @@ enum ProjectBackup {
     static func snapshot(projects: URL, support: URL, automatic: Bool,
                          window: ClosedRange<Date>? = nil,
                          limit: Int64 = automaticLimit, reserve: Int64 = 5_000_000_000,
+                         validatePause: (() -> Bool)? = nil,
                          progress: ((Int64) -> Void)? = nil) throws -> Result {
+        guard job.try() else { throw Failure.busy }
+        defer { job.unlock() }
         try validate(projects)
         try validate(support)
         let backups = root(in: support)
@@ -307,6 +397,8 @@ enum ProjectBackup {
         let project = try latest(source, window: window)
         let src = try directory(source, project.relative)
         defer { close(src) }
+        // A paused scan may still be flushing its required metadata.
+        guard isProject(project.items) else { throw Failure.changed }
         let total = try size(project.items)
         func recheck() throws {
             let current = try directory(AT_FDCWD, projects.path)
@@ -323,31 +415,57 @@ enum ProjectBackup {
             } else if try tree(src) != project.items {
                 throw Failure.changed
             }
+            // A long checksum pass can outlive the pause that triggered this job.
+            if automatic, let validatePause, !validatePause() { throw Failure.changed }
         }
 
         let history = try tree(dest)
         let suffix = "/" + project.name
+        // Browsing an older project in Finder may advance its directory mtime.
+        // Prefer the timestamp of the checksum written when we published it.
+        var receiptTimes: [String: (Int, Int)] = [:]
+        for item in history where !item.info.directory && item.path.hasSuffix("/" + receiptName) {
+            let parts = item.path.split(separator: "/")
+            if parts.count == 2 { receiptTimes[String(parts[0])] = item.info.time }
+        }
+        func backupTime(_ item: Item) -> (Int, Int) {
+            receiptTimes[String(item.path.prefix { $0 != "/" })] ?? item.info.time
+        }
         let previous = history.filter {
             $0.info.directory && $0.path.hasSuffix(suffix) && $0.path.split(separator: "/").count == 2
                 && !$0.path.hasPrefix(".")
-        }.max { $0.info.time < $1.info.time }
+        }.max { backupTime($0) < backupTime($1) }
         if let previous {
             let fd = try directory(dest, previous.path)
             defer { close(fd) }
-            if try equal(src, project.items, fd) {
-                try recheck()
-                return Result(url: backups.appendingPathComponent(previous.path, isDirectory: true),
-                              created: false, bytes: total)
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+            let container = String(previous.path.prefix { $0 != "/" })
+            do {
+                if let expected = try receipt(for: fd, container: container) {
+                    let old = try tree(fd)
+                    let actual = try checksum(src, project.items, comparing: fd, with: old)
+                    guard actual == expected.data else { throw Failure.integrity }
+                    guard try stamp(dest, previous.path) == previous.info, try tree(fd) == old,
+                          try receipt(for: fd, container: container) == expected else { throw Failure.changed }
+                    try recheck()
+                    return Result(url: backups.appendingPathComponent(previous.path, isDirectory: true),
+                                  created: false, bytes: total)
+                }
+            } catch Failure.integrity {
+                // A fresh copy from the live project is safe even if the old backup
+                // is damaged or different. Keep it untouched and never reuse it.
             }
         }
         if automatic {
-            guard total <= limit, try size(history) <= limit - total else { throw Failure.limit }
+            guard total <= limit - receiptSize, try size(history) <= limit - receiptSize - total else {
+                throw Failure.limit
+            }
         }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
-        let final = formatter.string(from: Date()) + "-" + UUID().uuidString
+        let final = formatter.string(from: Date()) + "-" + UUID().uuidString + receiptTag
         try publish(project.items, from: src, to: dest, as: final, subfolder: project.name,
                     total: total, reserve: reserve, progress: progress, recheck: recheck)
         return Result(url: backups.appendingPathComponent(final, isDirectory: true)
@@ -370,52 +488,95 @@ enum ProjectBackup {
         }
     }
 
-    /// Only copy the selected directory. Never open the original backup in Bambu Scan.
-    static func workingCopy(project: URL, exports: URL) throws -> URL {
+    private static func isProject(_ items: [Item]) -> Bool {
+        items.contains { $0.path == "project.bspr" && $0.info.bytes > 0 } &&
+        items.contains { $0.path == "project.json" && $0.info.bytes > 0 } &&
+        items.contains { $0.isScanData }
+    }
+
+    // Serialize manual checks, working copies and snapshots without ever blocking
+    // callers waiting for another job. Revalidate both input paths at commit.
+    private static func inspect<T>(_ project: URL, action: (
+        _ src: Int32, _ items: [Item], _ expected: Data?, _ summary: Verification,
+        _ recheck: () throws -> Void
+    ) throws -> T) throws -> T {
+        guard job.try() else { throw Failure.busy }
+        defer { job.unlock() }
         try validate(project)
-        try validate(exports)
-        let a = project.path.lowercased() + "/", b = exports.path.lowercased() + "/"
-        guard !a.hasPrefix(b), !b.hasPrefix(a) else { throw Failure.unsafe }
         let src: Int32
         do { src = try directory(AT_FDCWD, project.path) }
         catch Failure.changed { throw Failure.invalidProject }
         defer { close(src) }
-        let dest: Int32
-        do { dest = try directory(AT_FDCWD, exports.path) }
-        catch Failure.changed { throw Failure.missingExports }
-        defer { close(dest) }
+        guard flock(src, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
         let sourceID = try stamp(src)
-        let destID = try stamp(dest)
-        guard try !contains(sourceID, directoryFD: dest), try !contains(destID, directoryFD: src) else {
-            throw Failure.unsafe
-        }
-        guard flock(dest, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        let container = project.deletingLastPathComponent().lastPathComponent
+        let expected = try receipt(for: src, container: container)
+        let invalid: Failure = expected == nil ? .invalidProject : .integrity
         // Reject a higher-level folder before inspecting any unrelated descendants.
         do {
             guard try stamp(src, "project.bspr").bytes > 0, try stamp(src, "project.json").bytes > 0,
-                  try stamp(src, "scans").directory else { throw Failure.invalidProject }
-        } catch Failure.changed { throw Failure.invalidProject }
+                  try stamp(src, "scans").directory else { throw invalid }
+        } catch Failure.changed { throw invalid }
         let items = try tree(src)
-        guard items.contains(where: { $0.path == "project.bspr" && $0.info.bytes > 0 }),
-              items.contains(where: { $0.path == "project.json" && $0.info.bytes > 0 }),
-              items.contains(where: { $0.isScanData }) else { throw Failure.invalidProject }
-        let final = "S1-Work-" + UUID().uuidString
-        try publish(items, from: src, to: dest, as: final, subfolder: nil,
-                    total: try size(items), reserve: 5_000_000_000, progress: nil) {
-            let current = try stamp(AT_FDCWD, exports.path)
-            guard current.device == destID.device, current.inode == destID.inode,
-                  try stamp(AT_FDCWD, project.path) == sourceID,
-                  try tree(src) == items else { throw Failure.changed }
+        guard isProject(items) else { throw invalid }
+        let summary = Verification(verified: expected != nil, bytes: try size(items),
+                                   files: items.reduce(0) { $0 + ($1.info.directory ? 0 : 1) })
+        return try action(src, items, expected?.data, summary) {
+            guard try stamp(AT_FDCWD, project.path) == sourceID, try tree(src) == items,
+                  try receipt(for: src, container: container) == expected else { throw Failure.changed }
         }
-        return exports.appendingPathComponent(final, isDirectory: true)
+    }
+
+    /// On demand only. Legacy projects get a full read and structural checks, but
+    /// no historical content claim. Never create a checksum from untrusted history.
+    static func verify(project: URL) throws -> Verification {
+        try inspect(project) { src, items, expected, summary, recheck in
+            let actual = try checksum(src, items)
+            if let expected, actual != expected { throw Failure.integrity }
+            try recheck()
+            return summary
+        }
+    }
+
+    static func workingCopy(project: URL, exports: URL) throws -> URL {
+        try restore(project: project, exports: exports).url
+    }
+
+    /// A single pass validates both the historical checksum and the working copy.
+    static func restore(project: URL, exports: URL) throws -> (url: URL, verification: Verification) {
+        try validate(exports)
+        let a = project.path.lowercased() + "/", b = exports.path.lowercased() + "/"
+        guard !a.hasPrefix(b), !b.hasPrefix(a) else { throw Failure.unsafe }
+        return try inspect(project) { src, items, expected, summary, recheck in
+            let dest: Int32
+            do { dest = try directory(AT_FDCWD, exports.path) }
+            catch Failure.changed { throw Failure.missingExports }
+            defer { close(dest) }
+            let destID = try stamp(dest)
+            guard try !contains(stamp(src), directoryFD: dest), try !contains(destID, directoryFD: src) else {
+                throw Failure.unsafe
+            }
+            guard flock(dest, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+            let final = "S1-Work-" + UUID().uuidString
+            try publish(items, from: src, to: dest, as: final, subfolder: nil,
+                        total: summary.bytes, reserve: 5_000_000_000, progress: nil, expected: expected) {
+                let current = try stamp(AT_FDCWD, exports.path)
+                guard current.device == destID.device, current.inode == destID.inode else { throw Failure.changed }
+                try recheck()
+            }
+            return (exports.appendingPathComponent(final, isDirectory: true), summary)
+        }
     }
 
     // Snapshots retain the project folder under a timestamp. Working copies
     // expose project.bspr directly inside a uniquely named directory on D:.
     private static func publish(_ items: [Item], from src: Int32, to dest: Int32, as final: String,
                                 subfolder: String?, total: Int64, reserve: Int64,
-                                progress: ((Int64) -> Void)?, recheck: () throws -> Void) throws {
-        try checkSpace(dest, total, reserve)
+                                progress: ((Int64) -> Void)?, expected: Data? = nil,
+                                recheck: () throws -> Void) throws {
+        let overhead = subfolder == nil ? 0 : receiptSize
+        guard total <= Int64.max - overhead else { throw Failure.full }
+        try checkSpace(dest, total + overhead, reserve)
         let staging = ".partial-" + UUID().uuidString
         guard mkdirat(dest, staging, 0o700) == 0 else { throw problem() }
         var published = false
@@ -439,11 +600,23 @@ enum ProjectBackup {
             if !item.info.directory {
                 done += item.info.bytes
                 progress?(done)
-                try checkSpace(dest, total - done, reserve)
+                try checkSpace(dest, total + overhead - done, reserve)
             }
         }
 
+        let copied = try tree(copy)
+        let actual = try checksum(src, items, comparing: copy, with: copied)
+        if let expected, actual != expected { throw Failure.integrity }
+        if subfolder != nil {
+            try writeReceipt(actual, to: temp)
+            try checkSpace(dest, 0, reserve)
+        }
+        if let subfolder {
+            guard try names(temp) == [receiptName, subfolder].sorted(),
+                  try receipt(for: copy, container: final)?.data == actual else { throw Failure.integrity }
+        }
         // The paths about to be published must still refer to our open directories.
+        guard try tree(copy) == copied else { throw Failure.changed }
         guard try stamp(dest, staging) == stamp(temp), try stamp(temp, subfolder ?? ".") == stamp(copy) else {
             throw Failure.unsafe
         }

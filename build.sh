@@ -1,19 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+APP_NAME=$(python3 -B scripts/release.py app-name)
 mkdir -p build
+archive=${S1_WINE_ARCHIVE:-"$PWD/build/wine-11.0.tar.xz"}
+if [[ ! -f "$archive" || -L "$archive" ]]; then
+    echo 'Set S1_WINE_ARCHIVE to the Wine 11.0 source archive. See bridge/memory/README.md.' >&2
+    exit 1
+fi
 ./tools/icon.sh
 ./bridge/build.sh
 ./bridge/usb/build.sh
 STAGE=$(mktemp -d "$PWD/build/package.XXXXXXXX")
-archive=${S1_WINE_ARCHIVE:-"$PWD/build/wine-11.0.tar.xz"}
-if [[ ! -f "$archive" ]]; then
-    echo 'Set S1_WINE_ARCHIVE to the Wine 11.0 source archive. See bridge/memory/README.md.' >&2
-    exit 1
-fi
 ./bridge/memory/build.sh "$STAGE/.memory" "$archive"
 mv "$STAGE/.memory/source" "$STAGE/Wine-Source"
-APP="$STAGE/S1 扫描助手.app"
+APP="$STAGE/$APP_NAME"
 CONTENTS="$APP/Contents"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp src/Info.plist "$CONTENTS/"

@@ -61,6 +61,16 @@ import Foundation
             let selected = snapshot([wine, native]).metrics(since: nil, gpu: nil)
             precondition(selected.processCount == 2 && selected.residentBytes == 2048)
         }
+        for length in [0, 11, 12, 13, 19, 20, 21, 64] {
+            let dir = tuned.replacingOccurrences(of:"012345abcdef", with:String(repeating:"c",count:length))
+            let wine = task(11,10,"Bambu Scan.exe",dir + loader)
+            let result = snapshot([launcher, wine]).metrics(since:nil,gpu:nil)
+            precondition(result.processCount == ([12, 20].contains(length) ? 2 : 0))
+        }
+        let broken = tuned.replacingOccurrences(of:"012345abcdef",with:"0123456789abcdef000z")
+        let invalid = task(11,10,"Bambu Scan.exe",broken + loader)
+        precondition(snapshot([launcher,invalid]).metrics(since:nil,gpu:nil) == .empty)
+        print("PASS legacy and three-component cache keys, malformed and non-hex keys")
         let missing = snapshot([]).metrics(since: nil, gpu: 42)
         precondition(missing.processCount == 0 && missing.cpuPercent == nil && missing.residentBytes == nil)
         precondition(missing.systemGPUPercent == 42)

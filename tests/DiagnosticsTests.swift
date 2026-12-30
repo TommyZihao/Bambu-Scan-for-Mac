@@ -106,6 +106,15 @@ import Foundation
         let error = stamp + "[Connect] GetLastError = 4295294992\n"
         let hex = stamp + "[Connect] failed 2E01-0001-0005-0010\n"
         let recovered = stamp + "[DeviceHomeSync] toolbar device status changed: status=1, online=true\n"
+        let hotspot = stamp + "[36] [WirelessConnectFlowController.cpp:HandleConnectFailure:3813] [WirelessConnect] attempt finished, attempt_id: 1, target_sn: PRIVATE, result: 1, error_code: 4295163932\r\n"
+        for (text, expected) in [(hotspot, true), (hotspot + recovered, false),
+                                 (stamp + "serial=4295163932\n", false),
+                                 (hotspot.replacingOccurrences(of: "3932", with: "39320"), false),
+                                 (hotspot.replacingOccurrences(of: "HandleConnectFailure", with: "Other"), false)] {
+            try Data(text.utf8).write(to: file)
+            let status = Diagnostics.recentHints(base: base, since: launch, now: now)
+            precondition((status.error == .hotspot) == expected)
+        }
         let cases = [(error, true), (hex, true), (String(hex.dropLast()), false), ("Connect 4295294992\n", false),
                      (error + recovered, false), (recovered + error, true), (stamp + "serial=4295294992\n", false),
                      (stamp + "GetLastError 42952949920\n", false), (error.replacingOccurrences(of: "12:00", with: "11:59"), false),

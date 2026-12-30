@@ -59,9 +59,26 @@ swiftc -swift-version 5 -O -warnings-as-errors src/Reconnect.swift tests/Reconne
 build/test-reconnect
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device}.swift tests/DeviceTests.swift -o build/test-device
 build/test-device
+swiftc -swift-version 5 -O -warnings-as-errors src/ScanProtection.swift tests/ScanProtectionTests.swift -o build/test-protection
+build/test-protection
+swiftc -swift-version 5 -O -warnings-as-errors src/LinkEvidence.swift tests/LinkEvidenceTests.swift -o build/test-link-evidence
+build/test-link-evidence
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,ConnectionJournal}.swift tests/ConnectionJournalTests.swift -o build/test-journal
+build/test-journal
+swiftc -swift-version 5 -O -warnings-as-errors src/WiFiActivity.swift tests/WiFiActivityTests.swift -o build/test-wifi-activity
+build/test-wifi-activity
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/InfraredTests.swift -o build/test-infrared
+build/test-infrared
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/ScanRoundsTests.swift -o build/test-rounds
+build/test-rounds
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused
+build/test-paused
 ./bridge/usb/test.sh
+./bridge/usb/trace/test.sh
+python3 -B scripts/test_release.py
 ./bridge/bench.sh
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh
 python3 -B tests/test_scan_windows.py
 python3 -B tests/test_live_profile.py
+python3 -B tests/test_scan_trials.py

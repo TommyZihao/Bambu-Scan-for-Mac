@@ -36,17 +36,39 @@ struct Dashboard: View {
     @AppStorage("autoBackup") private var autoBackup = false
     @State private var page = "总览"
     @State private var copied = false
+    @State private var replaceRecording = false
     @State private var confirmRepair = false
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
-        model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
+        if model.link == .online, let status = model.flowStatus { return "已握手 · " + status }
+        if model.link == .online, model.connection?.evidence.wirelessHandshake == true { return "无线握手已确认" }
+        return model.link == .online && !model.device.hasPrefix("S1") ? "软件已握手 · 请核对连接方式" : model.link.rawValue
     }
     private var linkAdvice: String {
+        if model.link == .online, model.flowStatus != nil {
+            return "握手已完成，扫描数据仍需单独核对。请先在 Bambu Scan 确认预览、点云和暂停状态，避免直接拔线。"
+        }
+        if model.connection?.needsAttention == true {
+            return "本次设备检查有异常，请先在 Bambu Scan 核对设备提示。"
+        }
+        if model.link == .online, model.connection?.evidence.wirelessHandshake == true {
+            return "S1 已无线连接（实验性）。扫描前请收起 Wi-Fi 菜单，并离开系统设置的 Wi-Fi 页面。保存后再切回原网络。"
+        }
+        if model.running, model.link != .online, model.wiredID == nil,
+           model.showingInfrared ? model.infrared?.interrupted == true : model.stats?.interrupted == true {
+            return "上次扫描遇到设备断连。请先确认暂停并保存项目，待设备空闲后用 USB 3 数据线直连 Mac。"
+        }
+        if model.link != .online, model.connection?.error == .hotspot {
+            return "热点连接曾报错。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单选中自己的 S1 热点，再等待设备上线。"
+        }
         if model.wiredID != nil && model.running {
             if model.waitingForHandshake {
-                return "USB 已接入，等待软件握手。助手会先等 \(Int(HandshakeGrace.duration)) 秒。"
+                return "USB 已接入，等待软件握手。若仍未上线，重连选项将在约 \(model.retrySeconds) 秒后可用。"
             }
-            if model.link == .unknown || model.link == .waiting {
+            if model.link == .unknown {
+                return "USB 已接入，近期日志中未见连接状态。长扫时请先核对 Bambu Scan 的预览和点云，避免直接拔线。"
+            }
+            if model.link == .waiting {
                 return "尚未确认本次握手。请先核对 Bambu Scan 的设备状态。"
             }
         }
@@ -59,13 +81,13 @@ struct Dashboard: View {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
                     Text("S1 扫描助手").font(.system(size:23,weight:.bold))
-                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  社区版 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                    Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
                 VStack(alignment:.trailing, spacing:4) {
                     Label(model.running ? linkLabel : "Bambu Scan 未启动",systemImage:"waveform.path.ecg")
-                        .foregroundStyle(model.link == .online && model.running ? mint : .white.opacity(0.85))
+                        .foregroundStyle(model.running && model.flowStatus != nil ? .orange : (model.link == .online && model.running ? mint : .white.opacity(0.85)))
                     Text(model.device).font(.callout).foregroundStyle(.secondary)
                 }
                 Button {
@@ -76,14 +98,32 @@ struct Dashboard: View {
                     .disabled(model.busy || model.checking).help("刷新当前页面")
             }
             Picker("功能",selection:$page) {
-                ForEach(["总览", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
+                ForEach(["总览", "连接", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
+            if model.running, let warning = model.flowWarning {
+                Label(warning, systemImage:"exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if model.wifiStatus == .repeated {
+                Label("附近网络列表反复更新。请收起 Wi-Fi 菜单，离开系统设置的 Wi-Fi 页面，保持热点连接。",
+                      systemImage:"wifi.exclamationmark")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if model.ready, let warning = model.storage.warning {
+                Label(model.storage.label + " · " + warning, systemImage:"externaldrive.badge.exclamationmark")
+                    .foregroundStyle(model.storage.level == .critical ? .red : .orange)
+                    .font(.callout).frame(maxWidth:.infinity,alignment:.leading)
+            }
             if model.busy {
                 HStack { ProgressView().controlSize(.small); Text(model.message).font(.callout); Spacer() }
             }
             ScrollView {
                 VStack(alignment:.leading, spacing:12) {
                     switch page {
+                    case "连接":
+                        connectionPage
                     case "扫描质量":
                         qualityPage
                     case "体检":
@@ -109,12 +149,15 @@ struct Dashboard: View {
                 Button {model.folder(Runtime.projects)} label: {Label("项目文件夹",systemImage:"folder")}
                 Button {model.folder(Runtime.exports)} label: {Label("导出文件夹",systemImage:"square.and.arrow.up")}
                 Spacer()
+                if model.journal.recording {
+                    Button("正在记录连接") { page = "连接" }.foregroundStyle(mint)
+                }
                 if model.backingUp {
                     ProgressView().controlSize(.small)
                     Text("备份中")
                 } else if !model.backupText.isEmpty {
-                    Button(model.backupFailed ? "查看备份提示" : "查看备份结果") { page = "备份与恢复" }
-                        .foregroundStyle(model.backupFailed ? .orange : mint)
+                    Button(model.backupFailed || model.missedPause ? "查看备份提示" : "查看备份结果") { page = "备份与恢复" }
+                        .foregroundStyle(model.backupFailed || model.missedPause ? .orange : mint)
                 }
                 Link("项目与帮助 ↗",destination:repo)
             }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary).padding(.horizontal,6)
@@ -124,7 +167,9 @@ struct Dashboard: View {
         .background(LinearGradient(colors:[Color(red:0.065,green:0.16,blue:0.18),ink,Color(red:0.07,green:0.09,blue:0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
         .preferredColorScheme(.dark).tint(mint)
         .onAppear { model.start(profile: Profile(rawValue:choice), automatically: autoOpen) }
+        .onDisappear { model.dashboardClosed() }
         .onChange(of: page) { _, _ in
+            model.selectConnection(page == "连接")
             model.selectQuality(page == "扫描质量")
             if page == "体检" { copied = false; model.inspect() }
         }
@@ -153,7 +198,7 @@ struct Dashboard: View {
                 Text("1. 在 Bambu Scan 暂停并等写入结束，再点“备份最近项目”。")
                 Text("2. 点击“从备份恢复”，选择含 project.bspr 的项目文件夹。")
                 Text("3. 从 Bambu Scan 打开 D 盘中新建的 S1-Work 副本。保留备份原件。")
-                Text("自动备份依赖蓝光暂停记录，请保持助手运行。红外散斑请手动保存和备份。若系统崩溃，尚未写入磁盘的修改可能丢失。")
+                Text("自动备份需要明确的正常暂停记录。蓝光交叉混合跟踪、断连或日志不全时，请保存后手动备份。")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
         } else {
@@ -229,6 +274,9 @@ struct Dashboard: View {
     @ViewBuilder private var resources: some View {
         HStack {
             Text("实时负载").font(.headline)
+            if model.ready {
+                Label(model.storage.label, systemImage:"internaldrive").font(.callout).foregroundStyle(.secondary)
+            }
             Spacer()
             Text("过去 90 秒　·　每 3 秒采样").font(.caption).foregroundStyle(.secondary)
         }
@@ -236,20 +284,139 @@ struct Dashboard: View {
             HistoryCard(title:"扫描进程 CPU",unit:"%",color:mint,samples:model.history.samples,field:\.cpu,minimumScale:100)
             HistoryCard(title:"整机 GPU",unit:"%",color:.cyan,samples:model.history.samples,field:\.gpu,minimumScale:100)
             HistoryCard(title:"常驻内存合计",unit:"GiB",color:.purple,samples:model.history.samples,field:\.gib,minimumScale:Double(Runtime.ram))
-            HistoryCard(title:"蓝光输入",unit:"FPS",color:.orange,samples:model.history.samples,field:\.input,minimumScale:60)
+            HistoryCard(title:model.showingInfrared ? "成功匹配" : "蓝光输入",unit:model.showingInfrared ? "次/秒" : "FPS",
+                        color:.orange,samples:model.history.samples,field:\.input,minimumScale:model.showingInfrared ? (model.infrared?.combined == true ? 20 : 16) : 60)
         }
-        if let warning = model.history.warning {
-            Label(warning,systemImage:"viewfinder.circle").foregroundStyle(.orange).font(.callout)
-        } else {
-            Text("CPU 每核计 100%，内存可能重复计入共享页。输入按近 2 秒激光帧估算，暂停或无新数据时留空。")
+        if model.flowWarning == nil || !model.running {
+            Text("CPU 每核计 100%，共享内存可能重复计入。" + (model.showingInfrared ? "曲线统计近期成功匹配消息，暂停或无新记录时留空。" : "输入按近 2 秒激光帧估算，暂停或无新数据时留空。"))
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var connectionPage: some View {
+        Panel {
+            HStack {
+                Label("设备连接", systemImage:model.connection?.evidence.wirelessHandshake == true ? "wifi" : "cable.connector").font(.headline)
+                Spacer()
+                Text(linkLabel).fontWeight(.medium)
+                    .foregroundStyle(model.flowStatus != nil ? .orange : (model.link == .online ? mint : .secondary))
+                Button("重新检查") { model.refresh() }.disabled(model.busy)
+            }
+            if let s = model.connection {
+                Grid(alignment:.leading, horizontalSpacing:22, verticalSpacing:9) {
+                    GridRow { Text("Mac 识别").foregroundStyle(.secondary); Text(model.device) }
+                    GridRow { Text("无线搜索").foregroundStyle(.secondary); Text(s.search) }
+                    if model.wifiStatus != .off {
+                        GridRow {
+                            Text("系统 Wi-Fi 列表").foregroundStyle(.secondary)
+                            switch model.wifiStatus {
+                            case .observing: Text("观察中，暂未发现反复更新")
+                            case .repeated: Text("近期反复更新，可能影响扫描流畅度").foregroundStyle(.orange)
+                            case .unavailable: Text("无法接收系统通知，请手动收起网络列表")
+                            case .off: EmptyView()
+                            }
+                        }
+                    }
+                    GridRow {
+                        Text("设备握手").foregroundStyle(.secondary)
+                        Text(s.handshake + (s.evidence.failedAttempts > 0 ? " · 近期有 \(s.evidence.failedAttempts) 条失败记录" : ""))
+                    }
+                    GridRow { Text("设备检查").foregroundStyle(.secondary); Text(s.checks).foregroundStyle(s.needsAttention ? .orange : Color.primary) }
+                }.font(.body).fixedSize(horizontal:false,vertical:true)
+                Divider()
+                Text(linkAdvice).font(.callout)
+                Text("连接信息来自近期日志，旧失败可能已恢复。助手只观察系统 Wi-Fi 列表的更新时间，不主动搜网或读取网络名称。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            } else { ProgressView("正在读取本次连接状态…").controlSize(.small) }
+        }
+        Panel {
+            HStack {
+                Label("离线连接记录", systemImage:"clock.arrow.circlepath").font(.headline)
+                if model.journal.recording {
+                    Text("已记录 \(model.journal.elapsed) 秒").foregroundStyle(mint).monospacedDigit()
+                } else if !model.journal.events.isEmpty {
+                    Text("已停止 · \(model.journal.events.count) 条").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(model.journal.recording ? "停止记录" : "开始记录") {
+                    if !model.journal.recording && !model.journal.events.isEmpty { replaceRecording = true }
+                    else { model.toggleJournal() }
+                }.buttonStyle(.borderedProminent)
+                Button("导出摘要…") { model.save(model.journal.report, name:"S1-connection.txt") }
+                    .disabled(model.journal.events.isEmpty)
+            }.alert("重新记录连接？",isPresented:$replaceRecording) {
+                Button("取消",role:.cancel) {}
+                Button("重新记录",role:.destructive) { model.toggleJournal() }
+            } message: { Text("这会清空当前记录。需要保留请先导出。") }
+            Text("每 3 秒检查一次，最多记录 15 分钟或 300 条变化。仅保存在内存中，退出前请导出。摘要不含网络名、地址、设备编号或原始日志。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if !model.journal.events.isEmpty {
+                Divider()
+                Text("最近的变化").font(.callout.weight(.medium))
+                ForEach(Array(model.journal.events.indices.suffix(5).reversed()), id:\.self) { i in
+                    let event = model.journal.events[i]
+                    HStack(alignment:.top) {
+                        Text("+\(event.seconds)s").monospacedDigit().foregroundStyle(mint).frame(width:55,alignment:.leading)
+                        Text(event.snapshot.summary).fixedSize(horizontal:false,vertical:true)
+                    }.font(.caption)
+                }
+            }
+        }
+        Panel {
+            Label("推荐 USB 3 直连 · 无线连接（实验性）",systemImage:"cable.connector").font(.headline)
+            Text("长时间扫描优先使用原装数据线直连 Mac，等待 Bambu Scan 显示在线。下面的步骤仅用于无线测试。").font(.callout)
+            Text("设备空闲时拔掉 USB。保持 Bambu Scan 打开，从菜单栏加入 S1 热点。收起网络列表并离开系统设置的 Wi-Fi 页面，等软件显示在线后再扫。期间可能无法上网，保存后请手动切回原网络。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
+    private func infraredDetails(_ ir: InfraredStats) -> some View {
+        let phase: String = switch ir.state {
+        case .scanning: "扫描中"
+        case .pausing: "正在暂停"
+        case .paused: ir.interrupted ? "断连后已暂停" : "已暂停"
+        case .ended: "历史记录"
+        }
+        return VStack(alignment:.leading, spacing:10) {
+            HStack {
+                Label((ir.combined ? "蓝光交叉 · " : "红外散斑 · ") + phase, systemImage:"viewfinder").font(.headline)
+                Text(String(ir.start.dropLast(4))).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                Button("备份最近项目") { model.backup() }
+                    .disabled(ir.isActive || model.busy || model.backingUp || !model.installed)
+                Button("导出统计…") { model.save(ir.matchingCSV, name:"S1-matching.csv") }
+            }
+            if ir.combined {
+                Text("纹理 / 几何 / 标记点 · 此处按成功匹配次数统计，无法换算激光输入帧率。保存后请手动备份。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            if ir.interrupted, let n = ir.silentSeconds {
+                Text("设备离线前约 \(String(format:"%.2f",n)) 秒未见新的匹配结果。").font(.callout).foregroundStyle(.orange)
+            }
+            HStack(spacing:10) {
+                stat("时长（秒）",String(format:"%.1f",ir.seconds))
+                stat("成功消息",value(ir.successes))
+                stat("失败消息",value(ir.failures))
+                stat("成功次数 / 秒",ir.rate.map { String(format:"%.2f",$0) } ?? "—")
+                stat("点云峰值",value(ir.pointPeak))
+            }
+            Divider()
+            HStack(spacing:10) {
+                stat("间隔超过 200 毫秒（次）",value(ir.longGaps))
+                stat("最长间隔（毫秒）",value(ir.longestGapMS))
+                stat("最多连续失败（次）",value(ir.peakFailures))
+            }
+            Text("间隔按主线程相邻匹配结果计算，包含失败。连续失败时仍在产生结果，可尝试移回已扫区域。两项都不能直接判断丢包。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Text((ir.complete ? "已核对本次暂停。" : "仅统计可读取的记录，区间可能不完整。") + "匹配消息不能代表已保存帧数或扫描质量。请在 Bambu Scan 完成并保存。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
 
     private func infrared(_ reading: SpeckleStatus) -> some View {
         VStack(alignment:.leading, spacing:8) {
             HStack {
-                Label("最近一次红外散斑匹配",systemImage:"viewfinder").font(.headline)
+                Label("最近一次匹配记录",systemImage:"viewfinder").font(.headline)
                 Text(String(reading.timestamp.dropLast(4))).foregroundStyle(.secondary).font(.caption).monospacedDigit()
                 Spacer()
                 Button("备份最近项目") { model.backup() }
@@ -261,11 +428,42 @@ struct Dashboard: View {
         }
     }
 
+    private var roundComparison: some View {
+        let rows = model.rounds.rows
+        return Panel {
+            HStack {
+                Label("本次暂停对比",systemImage:"tablecells").font(.headline)
+                Spacer()
+                Button("导出对比…") { model.save(model.rounds.csv, name:"S1-rounds.csv") }
+            }
+            Grid(alignment:.leading, horizontalSpacing:18, verticalSpacing:7) {
+                GridRow {
+                    Text("轮次"); Text("统计项"); Text("时长"); Text("速率")
+                    Text("失败消息"); Text("点云峰值"); Text("暂停")
+                }.foregroundStyle(.secondary)
+                ForEach(Array(rows.indices.suffix(5).reversed()), id:\.self) { i in
+                    let r = rows[i]
+                    GridRow {
+                        Text("\(i+1)"); Text(r.label)
+                        Text(r.seconds < 0 ? "—" : String(format:"%.1f 秒",r.seconds))
+                        Text(r.rate.map { String(format:"%.2f ",$0) + r.unit } ?? "—")
+                        Text(value(r.failures)); Text(value(r.peak))
+                        Text(r.interrupted ? "遇到断连" : "已暂停").foregroundStyle(r.interrupted ? .orange : Color.primary)
+                    }
+                }
+            }.font(.callout).monospacedDigit()
+            Text("显示最近 5 段，本次启动最多保留 12 段。每 3 秒检查一次，短暂停可能漏记。蓝光输入帧率和匹配次数不能直接比较。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
     @ViewBuilder private var qualityPage: some View {
-        if let current = model.recentInfrared { Panel { infrared(current) } }
+        if let ir = model.infrared { Panel { infraredDetails(ir) } }
+        else if let current = model.recentInfrared { Panel { infrared(current) } }
+        if !model.rounds.rows.isEmpty { roundComparison }
         Panel {
             HStack {
-                Text(model.recentInfrared == nil ? "最近一段蓝光扫描" : "蓝光历史记录").font(.headline)
+                Text(model.showingInfrared ? "激光帧历史记录" : "最近一段激光输入").font(.headline)
                 Spacer()
                 if model.analyzing { ProgressView().controlSize(.small) }
                 Button("重新分析") {model.loadQuality(force:true)}.disabled(model.analyzing)
@@ -367,8 +565,8 @@ struct Dashboard: View {
             }
         }
         Panel {
-            Label("无线连接",systemImage:"wifi").font(.headline)
-            Text("先保存项目，在 Bambu Scan 中选择无线连接。请按系统提示允许定位与本地网络访问。连接 S1 热点时，Mac 可能无法继续通过 Wi-Fi 上网。")
+            Label("无线连接（实验性）",systemImage:"wifi").font(.headline)
+            Text("先保存项目，核对 macport 的定位和本地网络权限。从菜单栏加入 S1 热点后，请收起列表并离开系统设置的 Wi-Fi 页面。期间可能无法上网，结束后请手动切回原网络。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             Text("体检只反映检查时的状态，切换连接后请点“重新检查”。").font(.caption)
             Divider()
@@ -381,12 +579,18 @@ struct Dashboard: View {
     @ViewBuilder private var backups: some View {
         HStack {
             Text("本机备份").font(.headline)
-            Toggle("暂停后自动备份",isOn:$autoBackup).toggleStyle(.switch)
+            Spacer()
+            Text(model.storage.label).foregroundStyle(.secondary).font(.callout)
+        }
+        HStack {
+            Toggle("暂停后自动备份",isOn:$autoBackup).toggleStyle(.switch).disabled(model.backingUp)
                 .controlSize(.small).font(.callout)
             Spacer()
             Button("备份最近项目") { model.backup() }
-                .disabled(model.busy || model.backingUp || !model.installed)
+                .disabled(model.busy || model.backingUp || !model.installed || model.infrared?.isActive == true)
                 .help("按最近写入的非空 EPJ 选择项目。请先暂停，等写入结束。")
+            Button("校验备份…") { model.makeWorkingCopy(verifyOnly:true) }
+                .disabled(model.busy || model.backingUp)
             Button("从备份恢复…") { model.makeWorkingCopy() }
                 .disabled(model.busy || model.backingUp || !model.installed)
                 .help("在 D 盘创建新的工作副本。不会覆盖当前项目或原始备份。")
@@ -397,13 +601,25 @@ struct Dashboard: View {
                 .foregroundStyle(model.backupFailed ? .orange : mint).lineLimit(2)
                 .help(model.backupText)
         }
+        if model.missedPause {
+            HStack {
+                Label("之前有一项备份操作未确认完成，请检查项目并手动备份。", systemImage:"exclamationmark.triangle")
+                    .foregroundStyle(.orange).font(.callout)
+                Spacer()
+                Button("知道了") { model.missedPause = false }
+            }
+        }
+        Text("新备份包含 SHA-256 校验单，移动时请保留整个时间戳目录。旧备份只能检查结构和可读性。")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         Text(autoBackup ? "保持助手运行。自动备份上限 20 GB，暂停副本可能无法建网，请仍在 Bambu Scan 中完成并保存。" :
              "请先完成并保存扫描。暂停副本可能无法建网，直接改写可能丢失数据，请用「从备份恢复」。")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
 
     @ViewBuilder private var results: some View {
-        if let current = model.recentInfrared { infrared(current) } else { blueResults }
+        if let ir = model.infrared { infraredDetails(ir) }
+        else if let current = model.recentInfrared { infrared(current) }
+        else { blueResults }
     }
 
     @ViewBuilder private var blueResults: some View {
@@ -435,7 +651,7 @@ struct Dashboard: View {
                     .fixedSize(horizontal:false,vertical:true)
             }.foregroundStyle(.secondary).font(.callout)
         } else {
-            Text("这里显示蓝光扫描的帧数、标记点和点云统计。红外散斑请在 Bambu Scan 查看。")
+            Text("暂无可读的蓝光帧或匹配记录。扫描后可在这里查看统计。")
                 .foregroundStyle(.secondary).padding(.vertical,16)
         }
     }

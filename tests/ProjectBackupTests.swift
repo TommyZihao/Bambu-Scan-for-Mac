@@ -15,7 +15,8 @@ import Darwin
 
     static func main() throws {
         // Only synthetic data under a disposable, canonical directory.
-        guard let canonical = realpath(fm.temporaryDirectory.path, nil) else { throw ProjectBackup.Failure.io }
+        let scratch = ProcessInfo.processInfo.environment["S1_BACKUP_TEST_TMP"] ?? fm.temporaryDirectory.path
+        guard let canonical = realpath(scratch, nil) else { throw ProjectBackup.Failure.io }
         defer { free(canonical) }
         let parent = URL(fileURLWithPath: String(cString: canonical)).appendingPathComponent(UUID().uuidString)
         let projects = parent.appendingPathComponent("Projects")
@@ -69,7 +70,78 @@ import Darwin
         try check(mode(data) == 0o644)
         let repeated = try snapshot(false)
         try check(!repeated.created && repeated.url.path == first.url.path)
+        let verified = try ProjectBackup.verify(project: first.url)
+        try check(verified.verified && verified.bytes == first.bytes && verified.files == 4)
+        let manifest = first.url.deletingLastPathComponent().appendingPathComponent(".s1-backup.sha256")
+        try check(mode(manifest) == 0o600 && !contents(first.url).contains(manifest.lastPathComponent))
+        let receipt = try Data(contentsOf: manifest)
+        try check(receipt.count < 128 && !String(decoding: receipt, as: UTF8.self).contains(paused.lastPathComponent))
+        // Independent SHA-256 fixture pins the v1 framing across future releases.
+        let fixture = "S1-backup-v1 SHA256 86d42d9f59273ccea717509abffd06129ffd7578394cfc96e4c687dccb13bdea\n"
+        try check(receipt == Data(fixture.utf8))
         print("PASS paused EPJ selection, complete tree, private permissions and deduplication")
+
+        // A 1.3 snapshot has a timestamp/UUID container and a project, without a receipt.
+        do {
+            let upgrade = parent.appendingPathComponent("Upgrade")
+            let history = upgrade.appendingPathComponent("S1ScanBackups")
+            let old = history.appendingPathComponent("20231114-221320-000-" + UUID().uuidString)
+            let previous = old.appendingPathComponent(paused.lastPathComponent)
+            try make(old)
+            try fm.copyItem(at: first.url, to: previous)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+                                 ofItemAtPath: previous.path)
+            try check(ProjectBackup.root(in: upgrade).path == history.path)
+            let legacy = try ProjectBackup.verify(project: previous)
+            try check(!legacy.verified && legacy.bytes == first.bytes)
+            let exactLimit = legacy.bytes + first.bytes + Int64(receipt.count)
+            func upgradedSnapshot(_ limit: Int64) throws -> ProjectBackup.Result {
+                try ProjectBackup.snapshot(projects: projects, support: upgrade, automatic: true, limit: limit)
+            }
+            try expect(.limit) { try upgradedSnapshot(exactLimit - 1) }
+            try check(contents(history) == [old.lastPathComponent])
+            let fresh = try upgradedSnapshot(exactLimit)
+            let container = fresh.url.deletingLastPathComponent()
+            try check(fresh.created && fresh.bytes == first.bytes && fresh.url.path != previous.path)
+            try check(container.lastPathComponent.hasSuffix("-sha256") && fresh.url.lastPathComponent == paused.lastPathComponent)
+            try check(Data(contentsOf: container.appendingPathComponent(manifest.lastPathComponent)) == receipt)
+            try check(ProjectBackup.verify(project: fresh.url).verified)
+            let reused = try upgradedSnapshot(exactLimit)
+            try check(!reused.created && reused.url.path == fresh.url.path && contents(history).count == 2)
+            try check(contents(old) == [paused.lastPathComponent] && Data(contentsOf: previous.appendingPathComponent(scan)) == initial)
+            try check(!ProjectBackup.verify(project: previous).verified)
+            print("PASS 1.3 snapshot preserved, counted toward cap, upgraded separately and reused at exact limit")
+        }
+
+        let finder = first.url.appendingPathComponent(".DS_Store")
+        let nestedFinder = first.url.appendingPathComponent("scans/scan_001/.DS_Store")
+        let finderBytes = Data("Finder metadata".utf8)
+        try finderBytes.write(to: finder)
+        try finderBytes.write(to: nestedFinder)
+        let browsed = try ProjectBackup.verify(project: first.url)
+        try check(browsed.verified && browsed.bytes == first.bytes && browsed.files == verified.files)
+        try check(!snapshot().created && contents(root).count == 1)
+        let finderExports = parent.appendingPathComponent("FinderExports")
+        try make(finderExports)
+        let clean = try ProjectBackup.restore(project: first.url, exports: finderExports)
+        try check(clean.verification.verified && !contents(clean.url).contains(".DS_Store"))
+        try check(!contents(clean.url.appendingPathComponent("scans/scan_001")).contains(".DS_Store"))
+        try check(Data(contentsOf: finder) == finderBytes && Data(contentsOf: nestedFinder) == finderBytes)
+        try fm.removeItem(at: finder)
+        try fm.removeItem(at: nestedFinder)
+        try make(finder)
+        try expect(.integrity) { try ProjectBackup.verify(project: first.url) }
+        try fm.removeItem(at: finder)
+        try fm.createSymbolicLink(at: finder, withDestinationURL: data)
+        try expect(.unsafe) { try ProjectBackup.verify(project: first.url) }
+        try fm.removeItem(at: finder)
+        try fm.linkItem(at: data, to: finder)
+        try expect(.unsafe) { try ProjectBackup.verify(project: first.url) }
+        try fm.removeItem(at: finder)
+        try check(mkfifo(finder.path, 0o600) == 0)
+        try expect(.unsafe) { try ProjectBackup.verify(project: first.url) }
+        try fm.removeItem(at: finder)
+        print("PASS Finder metadata ignored on verification, reuse and restore, with all type checks intact")
 
         let modified = (try fm.attributesOfItem(atPath: data.path)[.modificationDate] as! Date)
         var update = initial
@@ -83,24 +155,34 @@ import Darwin
             try ProjectBackup.snapshot(projects: projects, support: support, automatic: false, reserve: Int64.max)
         }
         try check(contents(root).count == 1)
+        let liveFinder = paused.appendingPathComponent(".DS_Store")
+        try finderBytes.write(to: liveFinder)
         let second = try ProjectBackup.snapshot(projects: projects, support: support, automatic: false, limit: 0)
         try check(second.created && Data(contentsOf: second.url.appendingPathComponent(scan)) == update)
+        try check(!contents(second.url).contains(".DS_Store") && Data(contentsOf: liveFinder) == finderBytes)
+        try fm.removeItem(at: liveFinder)
         try check(Data(contentsOf: replica) == initial && Data(contentsOf: data) == update)
         try check(!snapshot().created)
+        try finderBytes.write(to: finder)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_100_000_000)], ofItemAtPath: first.url.path)
+        let afterBrowsing = try snapshot()
+        try check(!afterBrowsing.created && afterBrowsing.url.path == second.url.path && contents(root).count == 2)
+        try fm.removeItem(at: finder)
         print("PASS same-length edits, low-space refusal, automatic cap, manual backup and immutable history")
 
         try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_000_000_000)], ofItemAtPath: older.path)
         let before = try contents(root)
         var interrupted = false
         try expect(.changed) {
-            try ProjectBackup.snapshot(projects: projects, support: support, automatic: true) { _ in
+            try ProjectBackup.snapshot(projects: projects, support: support, automatic: true, progress: { _ in
                 if interrupted { return }
                 interrupted = true
                 do {
                     try expect(.busy) { try snapshot() }
+                    try expect(.busy) { try ProjectBackup.verify(project: first.url) }
                     try Data("new".utf8).write(to: older)
                 } catch { fatalError("Simulated concurrent write failed: \(error)") }
-            }
+            })
         }
         try check(interrupted && contents(root) == before && Data(contentsOf: older) == Data("new".utf8))
         try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_000_000_000)], ofItemAtPath: older.path)
@@ -172,12 +254,12 @@ import Darwin
         try setDate(extra, end)
         var conflict = false
         try expect(.changed) {
-            try ProjectBackup.snapshot(projects: projects, support: windowSupport, automatic: true, window: interval) { _ in
+            try ProjectBackup.snapshot(projects: projects, support: windowSupport, automatic: true, window: interval, progress: { _ in
                 if conflict { return }
                 conflict = true
                 do { try setDate(older, end) }
                 catch { fatalError("Could not simulate new matching project: \(error)") }
-            }
+            })
         }
         try check(conflict && contents(windowRoot) == history)
         try setDate(older, after)
@@ -195,8 +277,14 @@ import Darwin
         func work(_ project: URL) throws -> URL {
             try ProjectBackup.workingCopy(project: project, exports: exports)
         }
-        let restored = try work(legacy)
-        let fresh = try work(first.url)
+        let legacyCheck = try ProjectBackup.verify(project: legacy)
+        try check(!legacyCheck.verified && legacyCheck.bytes == first.bytes && legacyCheck.files == 4)
+        let manualRestore = try ProjectBackup.restore(project: legacy, exports: exports)
+        let restored = manualRestore.url
+        let signedRestore = try ProjectBackup.restore(project: first.url, exports: exports)
+        let fresh = signedRestore.url
+        try check(!manualRestore.verification.verified && signedRestore.verification.verified)
+        try check(signedRestore.verification.bytes == first.bytes && signedRestore.verification.files == 4)
         let repeatedWork = try work(first.url)
         try check(Set([restored, fresh, repeatedWork]).count == 3)
         for url in [restored, fresh, repeatedWork] {
@@ -240,5 +328,147 @@ import Darwin
         try check(!fm.fileExists(atPath: absent.path))
         try check(contents(exports) == preserved && Data(contentsOf: keep) == Data("keep".utf8))
         print("PASS missing or empty required files, overlap and symlink refusal, no exports overwritten")
+
+        func damaged() throws {
+            try expect(.integrity) { try ProjectBackup.verify(project: first.url) }
+            try expect(.integrity) { try work(first.url) }
+            try check(contents(exports) == preserved)
+        }
+        // Same-length corruption at the last byte of a multi-block EPJ, with its mtime restored.
+        let previousTime = try fm.attributesOfItem(atPath: replica.path)[.modificationDate] as! Date
+        try update.write(to: replica)
+        try setDate(replica, previousTime)
+        try damaged()
+        try initial.write(to: replica)
+        let renamed = first.url.appendingPathComponent("merged-renamed")
+        let merged = first.url.appendingPathComponent("merged")
+        try fm.moveItem(at: merged, to: renamed)
+        try damaged()
+        try fm.moveItem(at: renamed, to: merged)
+        let extraFile = merged.appendingPathComponent("extra")
+        try Data().write(to: extraFile)
+        try damaged()
+        try fm.removeItem(at: extraFile)
+        let json = first.url.appendingPathComponent("project.json")
+        try fm.removeItem(at: json)
+        try damaged()
+        try Data("{}".utf8).write(to: json)
+        try check(ProjectBackup.verify(project: first.url).verified)
+        print("PASS full-tree SHA-256 catches equal-size EPJ damage, directory renames and added or missing files")
+
+        var invalidReceipt = receipt
+        invalidReceipt[invalidReceipt.count - 2] ^= 1
+        try invalidReceipt.write(to: manifest)
+        try damaged()
+        try Data("invalid".utf8).write(to: manifest)
+        try damaged()
+        try fm.removeItem(at: manifest)
+        try damaged()
+        try fm.createSymbolicLink(at: manifest, withDestinationURL: replica)
+        try expect(.unsafe) { try ProjectBackup.verify(project: first.url) }
+        try expect(.unsafe) { try work(first.url) }
+        try fm.removeItem(at: manifest)
+        try receipt.write(to: manifest)
+        try check(ProjectBackup.verify(project: first.url).verified)
+        try check(contents(exports) == preserved && Data(contentsOf: replica) == initial)
+        print("PASS malformed, altered, missing and symlinked checksums never downgrade to legacy recovery")
+
+        let isolated = parent.appendingPathComponent("Isolated")
+        try make(isolated)
+        let isolatedRoot = ProjectBackup.root(in: isolated)
+        func isolatedCopy() throws -> ProjectBackup.Result {
+            try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: true, window: interval)
+        }
+        var sabotaged = false
+        try expect(.integrity) {
+            try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: false, window: interval, progress: { _ in
+                if sabotaged { return }
+                do {
+                    let staging = try contents(isolatedRoot).first { $0.hasPrefix(".partial-") }!
+                    let target = isolatedRoot.appendingPathComponent(staging).appendingPathComponent(paused.lastPathComponent)
+                        .appendingPathComponent("project.bspr")
+                    guard fm.fileExists(atPath: target.path) else { return }
+                    try Data("bad!".utf8).write(to: target)
+                    sabotaged = true
+                } catch { fatalError("Could not simulate damage during staging: \(error)") }
+            })
+        }
+        try check(sabotaged && contents(isolatedRoot).isEmpty)
+        try check(Data(contentsOf: paused.appendingPathComponent("project.bspr")) == Data("bspr".utf8))
+        var pausedStill = true
+        var checks = 0
+        func confirmPause() -> Bool {
+            checks += 1
+            return pausedStill
+        }
+        try expect(.changed) {
+            try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: true, window: interval,
+                                       validatePause: confirmPause, progress: { _ in pausedStill = false })
+        }
+        try check(checks == 1 && !pausedStill && contents(isolatedRoot).isEmpty)
+        pausedStill = true
+        let oldCopy = try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: true,
+                                                 window: interval, validatePause: confirmPause)
+        try check(checks == 2 && oldCopy.created)
+        pausedStill = false
+        try expect(.changed) {
+            try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: true,
+                                       window: interval, validatePause: confirmPause)
+        }
+        try check(checks == 3 && contents(isolatedRoot).count == 1)
+        let independent = try ProjectBackup.snapshot(projects: projects, support: isolated, automatic: false,
+                                                      window: interval, validatePause: confirmPause)
+        try check(!independent.created && checks == 3 && independent.url.path == oldCopy.url.path)
+        print("PASS pause expiration cancels automatic commit and reuse, leaving manual backup independent")
+        let oldManifest = oldCopy.url.deletingLastPathComponent().appendingPathComponent(".s1-backup.sha256")
+        try invalidReceipt.write(to: oldManifest)
+        let replacement = try isolatedCopy()
+        try check(replacement.created && replacement.url != oldCopy.url)
+        try check(Data(contentsOf: oldManifest) == invalidReceipt && ProjectBackup.verify(project: replacement.url).verified)
+        try check(!isolatedCopy().created && contents(isolatedRoot).count == 2)
+        try expect(.integrity) { try work(oldCopy.url) }
+        try check(contents(exports) == preserved)
+        print("PASS corrupt staging rollback and fresh independent snapshot instead of reusing a corrupt checksum")
+
+        if CommandLine.arguments.contains("--benchmark") {
+            try benchmark(in: parent)
+        }
+    }
+
+    // Explicit opt-in. The timed portion excludes fixture creation and cleanup.
+    private static func benchmark(in folder: URL) throws {
+        let projects = folder.appendingPathComponent("BenchProjects")
+        let support = folder.appendingPathComponent("BenchSupport")
+        let project = projects.appendingPathComponent("Synthetic")
+        let scans = project.appendingPathComponent("scans/scan_001")
+        try fm.createDirectory(at: scans, withIntermediateDirectories: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: project.appendingPathComponent("project.json"))
+        try Data("bench".utf8).write(to: project.appendingPathComponent("project.bspr"))
+        let epj = scans.appendingPathComponent("scan_001.epj")
+        try Data().write(to: epj)
+        let file = try FileHandle(forWritingTo: epj)
+        let chunk = Data(repeating: 0x34, count: 1 << 20)
+        for _ in 0..<512 { try file.write(contentsOf: chunk) }
+        try file.synchronize()
+        try file.close()
+        func time<T>(_ name: String, _ body: () throws -> T) throws -> T {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = try body()
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            print("BENCH synthetic 512 MiB " + name + String(format: " %.1f ms", ms))
+            return result
+        }
+        let first = try time("snapshot") {
+            try ProjectBackup.snapshot(projects: projects, support: support, automatic: true)
+        }
+        for _ in 0..<5 {
+            let status = try time("verify") { try ProjectBackup.verify(project: first.url) }
+            guard status.verified, status.bytes == (512 << 20) + 7 else { throw ProjectBackup.Failure.integrity }
+        }
+        let same = try time("reuse") {
+            try ProjectBackup.snapshot(projects: projects, support: support, automatic: false)
+        }
+        guard !same.created, same.url.path == first.url.path else { throw ProjectBackup.Failure.integrity }
     }
 }

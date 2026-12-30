@@ -75,7 +75,10 @@ struct LiveMetrics: Sendable, Equatable {
                 if runtime != contents + "/Resources/wine" {
                     guard runtime.hasPrefix(helper), runtime.hasSuffix("/wine") else { continue }
                     let digest = runtime.dropFirst(helper.count).dropLast("/wine".count)
-                    guard digest.utf8.count == 12, digest.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+                    // The three-library copy key (1.3+) uses ten bytes. Older
+                    // single-library copies used a six-byte hex prefix.
+                    guard [12, 20].contains(digest.utf8.count),
+                          digest.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
                 }
                 let wine = Set((loaders + ["/bin/wineserver"]).map { runtime + $0 })
                 let helpers = Set(["bambuscan-engine", "bambuscan-ptx-compile"].map { contents + "/MacOS/" + $0 })

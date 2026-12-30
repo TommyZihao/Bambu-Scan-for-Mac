@@ -9,6 +9,11 @@ struct HandshakeGrace {
     private var usbID: UInt64?
     private var since: Date?
 
+    func remaining(now: Date) -> Int {
+        guard let since, (0..<Self.duration).contains(now.timeIntervalSince(since)) else { return 0 }
+        return Int(ceil(Self.duration - now.timeIntervalSince(since)))
+    }
+
     mutating func waiting(now: Date, session: Date?, usbID: UInt64?, online: Bool) -> Bool {
         if session != self.session || usbID != self.usbID {
             self.session = session

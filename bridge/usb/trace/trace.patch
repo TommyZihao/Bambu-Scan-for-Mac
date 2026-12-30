@@ -1,0 +1,90 @@
+--- a/unixlib.c
++++ b/unixlib.c
+@@ -71,6 +71,7 @@
+     void *buf;
+     uint32_t len;
+     IOUSBDevRequestTO req;
++    uint64_t trace_begin_ms;
+ };
+ 
+ static pthread_mutex_t lock;
+@@ -83,6 +84,8 @@
+ #define EVENT_RING 4096
+ static struct bs_usb_event events[EVENT_RING];
+ static unsigned int ev_head, ev_count;
++
++#include "trace.h"
+ 
+ static __attribute__((constructor)) void init_lock(void)
+ {
+@@ -289,15 +292,21 @@
+     int32_t status;
+ 
+     pthread_mutex_lock(&lock);
++    if (trace_on) {
++        trace_for(x)->callback++;
++        if (kr == kIOReturnAborted) trace_for(x)->aborted++;
++    }
+     /* aborted only because a sibling on this pipe was cancelled: queue it again */
+     if (kr == kIOReturnAborted && !x->cancelled && !x->control && !bytes && x->dev->open_count) {
+         if ((kr = start_xfer(x)) == kIOReturnSuccess) {
++            if (trace_on) trace_for(x)->retry++;
+             pthread_mutex_unlock(&lock);
+             return;
+         }
+     }
+     status = map_ior(kr);
+     if (kr == kIOReturnAborted && !x->cancelled && bytes) status = ST_SUCCESS;
++    if (trace_on) trace_done(x, status, bytes);
+     unlink_xfer(x);
+     push_event(x->cookie, status, bytes);
+     pthread_mutex_unlock(&lock);
+@@ -313,6 +322,7 @@
+ 
+     for (x = xfers; x; x = x->next)
+         if (x->dev == d && (all || (!x->control && x->endpoint == endpoint))) {
++            if (trace_on && !x->cancelled) trace_for(x)->cancel++;
+             x->cancelled = 1;
+             if (x->control) ep0 = 1;
+         }
+@@ -359,6 +369,7 @@
+     pthread_mutex_lock(&lock);
+     run_loop = CFRunLoopGetCurrent();
+     CFRetain(run_loop);
++    trace_start();
+     pthread_cond_broadcast(&state_cond);
+     pthread_mutex_unlock(&lock);
+ 
+@@ -386,6 +397,10 @@
+     for (p->count = 0; ev_count && p->count < p->cap; p->count++, ev_count--) {
+         out[p->count] = events[ev_head];
+         ev_head = (ev_head + 1) % EVENT_RING;
++    }
++    if (trace_on) {
++        trace_counts.waits++;
++        trace_counts.delivered += p->count;
+     }
+     pthread_cond_broadcast(&state_cond);
+     pthread_mutex_unlock(&lock);
+@@ -705,11 +720,13 @@
+         p->status = map_ior(kr);
+         goto done;
+     }
++    if (trace_on) x->trace_begin_ms = trace_clock();
+     x->next = xfers;
+     xfers = x;
+     d->pending++;
+     p->status = ST_PENDING;
+ done:
++    if (trace_on) trace_submission(p->control, p->endpoint, p->status);
+     pthread_mutex_unlock(&lock);
+     return ST_SUCCESS;
+ }
+@@ -723,6 +740,7 @@
+     for (x = xfers; x; x = x->next)
+         if (x->xid == p->xid) {
+             if (!x->cancelled) {
++                if (trace_on) trace_for(x)->cancel++;
+                 x->cancelled = 1;
+                 if (x->control) (*x->dev->dev)->USBDeviceAbortPipeZero(x->dev->dev);
+                 else (*x->iface->intf)->AbortPipe(x->iface->intf, x->pipe);

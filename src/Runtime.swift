@@ -18,7 +18,7 @@ enum Profile: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
     var label: String { ["均衡优化","稳健编译","原版设置"][rawValue] }
     var summary:String {
-        ["USB 重连、红外内存兼容与 GPU 公平排队（实验性）","错开大型编译任务，保留原版 GPU 请求调度","不附加任何优化参数，使用原版兼容层"][rawValue]
+        ["推荐 USB 3 直连 · 优化有线重连、红外内存统计与 GPU 调度","错开大型编译任务，保留原版 GPU 请求调度","不附加任何优化参数，使用原版兼容层"][rawValue]
     }
 }
 enum Runtime {

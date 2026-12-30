@@ -103,7 +103,7 @@ private enum MetricsTests {
                                 failures: -1, pointPeak: 8, complete: false, tailFailures: -1)
             try check(old.matchedMarkers == -1 && old.zeroMarkers == -1 && old.observedFailures == -1,
                       "missing diagnostic fields were treated as observations")
-            try check(!old.paused && old.coverageAdvice == nil, "old initializer implied a current pause")
+            try check(!old.paused && !old.pauseFailed && old.coverageAdvice == nil, "old initializer implied a current pause")
         }
         try test("empty folder, non-laser data and incomplete input") { f in
             try check(ScanStats.recent(base: f.base) == nil, "empty folder became a scan")
@@ -260,6 +260,15 @@ private enum MetricsTests {
             try f.write(first + second + status("2028-02-29 10:00:02.200", "8 to 7"), to: f.wine)
             let resumed = try f.stats()
             try check(!resumed.complete && !resumed.paused, "resumed scan retained a stale pause")
+            let emptyRun = status("2028-02-29 10:00:02.200", "8 to 7") +
+                pause("2028-02-29 10:00:02.250")
+            try f.write(first + second + emptyRun, to: f.wine)
+            let empty = try f.stats()
+            try check(!empty.complete && !empty.paused && !empty.pauseFailed,
+                      "a rapid second pause with no frames re-completed old data")
+            try f.write(first + second + "[\(a)] Wait scan pause timeout\n", to: f.wine)
+            let late = try f.stats()
+            try check(late.complete && late.paused && !late.pauseFailed, "late callback from the prior scan")
         }
         try test("backup window requires a current and still paused segment") { f in
             try f.write(frame(a, 1) + frame(b, 2), to: f.laser)
@@ -288,12 +297,70 @@ private enum MetricsTests {
             try check(stats.backupWindow(base: f.base, since: since, now: stopped.addingTimeInterval(-0.5)) == nil,
                       "future pause was accepted")
             let later = "2028-02-29 10:00:02.250"
+            let callback = "[SubWinTools.cpp:SlotPauseScanTaskFinished:4143] Async scan pause finished:"
+            let failed = "[\(later)] \(callback) error_code=1, scan_status=8, online=true, home_blocked=false\r\n"
+            let timeout = "[\(later)] [WorkScan.cpp:PauseScan:100] Wait scan pause timeout\n"
+            for text in [paused + failed, paused + timeout, timeout,
+                         paused + failed.replacingOccurrences(of: "error_code=1", with: "error_code=-2"),
+                         timeout.replacingOccurrences(of: later, with: c) + paused,
+                         paused + timeout.replacingOccurrences(of: later, with: "2028-02-29 10:00:21.000")] {
+                try f.write(text, to: f.wine)
+                let problem = try f.stats()
+                try check(problem.pauseFailed && !problem.paused && !problem.complete && !problem.interrupted,
+                          "pause error or timeout accepted as success")
+                try check(problem.coverageAdvice != nil &&
+                          problem.backupWindow(base: f.base, since: since, now: now) == nil,
+                          "failed pause published a backup window")
+                try check(stats.backupWindow(base: f.base, since: since, now: now) == nil,
+                          "stale cached pause ignored a delayed error")
+            }
+            let started = "[\(a)] \(callback) error_code=0, scan_status=7, online=true, home_blocked=false\n"
+            let confirmed = failed.replacingOccurrences(of: "error_code=1", with: "error_code=0")
+            for text in [started + paused + confirmed, paused + timeout.replacingOccurrences(of: later, with: "2028-02-29 09:59:59.900"),
+                         paused + confirmed.replacingOccurrences(of: "error_code=0", with: "other_error_code=1")] {
+                try f.write(text, to: f.wine)
+                let normal = try f.stats()
+                try check(!normal.pauseFailed && normal.complete && normal.paused &&
+                          normal.backupWindow(base: f.base, since: since, now: now) == expected,
+                          "unrelated error, start or successful callback blocked a normal pause")
+            }
+            let offline = "[\(later)] [SubWinTools.cpp:SlotPauseScanTaskFinished:4143] Async scan pause finished: error_code=0, scan_status=8, online=false, home_blocked=false\n"
+            let disconnect = "[\(c)] [SubWinTools.cpp:PauseScanForDeviceDisconnect:3409] disconnect\n"
+            for text in [paused + offline, disconnect + paused, disconnect + paused + offline] {
+                try f.write(text, to:f.wine)
+                let interrupted = try f.stats()
+                try check(interrupted.interrupted && !interrupted.complete && interrupted.coverageAdvice != nil, "offline pause misclassified")
+                try check(stats.backupWindow(base:f.base,since:since,now:now) == nil, "late disconnect allowed a backup")
+            }
+            let delayed = status("2028-02-29 10:00:12.150", "7 to 8")
+            try f.write(delayed + offline.replacingOccurrences(of:later,with:"2028-02-29 10:00:12.500"), to:f.wine)
+            let lost = try f.stats()
+            try check(lost.paused && lost.interrupted && !lost.complete, "delayed disconnect was missed")
+            try f.write(delayed, to:f.wine)
+            let unknown = try f.stats()
+            try check(!unknown.paused && !unknown.complete, "unconfirmed long gap relaxed pause rules")
+            try f.write(paused + "[\(later)] [SubWinTools.cpp:PauseScanForDeviceDisconnect:3418] no disconnect pause needed for scan_status=8\n", to:f.wine)
+            let noAction = try f.stats()
+            try check(noAction.complete && !noAction.interrupted, "idle device event marked as interruption")
+            try f.write(offline.replacingOccurrences(of:later,with:"2028-02-29 09:59:59.000") + paused, to:f.wine)
+            let laterScan = try f.stats()
+            try check(!laterScan.interrupted && laterScan.complete, "previous disconnect carried into a new scan")
+            try check(stats.backupWindow(base:f.base,since:since,now:now) == expected, "old callback blocked new backup")
             try f.write(paused + status(later, "8 to 0"), to: f.wine)
             let historical = try f.stats()
             try check(historical.complete, "exit erased a finished scan")
             try check(!historical.paused && historical.coverageAdvice == nil, "exit left a current pause")
             try check(historical.backupWindow(base: f.base, since: since, now: now) == nil,
                       "exited project was backed up")
+            try f.write(paused + status(later, "8 to 0") +
+                        timeout.replacingOccurrences(of: later, with: "2028-02-29 10:00:04.000"), to: f.wine)
+            let exited = try f.stats()
+            try check(exited.complete && !exited.paused && !exited.pauseFailed,
+                      "an unrelated timeout after project exit erased prior history")
+            try f.write(paused + failed + status("2028-02-29 10:00:04.000", "8 to 0"), to: f.wine)
+            let exitedFailure = try f.stats()
+            try check(!exitedFailure.complete && exitedFailure.pauseFailed,
+                      "project exit erased a real pause failure")
             let resumed = status(later, "8 to 7")
             for invalid in [
                 "", status(a, "7 to 8"), status(stop, "7 to 9"), status(stop, "9 to 8"),
@@ -334,6 +401,8 @@ private enum MetricsTests {
                             "[\(c)] laser3d num(src) = 4, frame id = 0bad\n", to: f.laser)
                 let s = try f.stats()
                 try check(s.frames == 2 && abs(s.fps - 50) < 0.0001, "invalid calendar/time or ID accepted")
+                try check(s.start == before + " 23:59:59.990" && s.end == after + " 00:00:00.010",
+                          "endpoint date or fractional digits changed across midnight")
             }
         }
         try test("word boundaries, repeated anchors and CRLF") { f in
@@ -359,6 +428,25 @@ private enum MetricsTests {
             try data.write(to: f.laser)
             let s = try f.stats()
             try check(s.frames == 2 && s.end == b, "split line lost at boundary")
+        }
+        try test("several reverse blocks and short final fragment keep an exact join") { f in
+            let block = 256 * 1024
+            let line = String(repeating: "x", count: 1023) + "\n"
+            let noise = String(repeating: line, count: 255)
+            func fillAfter(_ row: String, split: Int) -> String {
+                let bytes = block - noise.utf8.count - row.utf8.count + split
+                return row + noise + String(repeating: "x", count: bytes - 1) + "\n"
+            }
+            // The first record starts only five bytes before a block boundary.
+            try f.write(fillAfter(frame(a, 100), split: 5) + fillAfter(frame(b, 101), split: 0) +
+                        fillAfter(frame(c, 102), split: 0), to: f.laser)
+            try f.write(fillAfter(marker(a, 100, 0), split: 5) + fillAfter(marker(b, 101, 2), split: 0) +
+                        fillAfter(marker(c, 102, 8), split: 0), to: f.matches)
+            try f.write(fillAfter(point(b, 40), split: 5) + fillAfter(pause(stop), split: 0), to: f.wine)
+            let s = try f.stats()
+            try check(s.complete && s.paused && s.frames == 3 && s.matchedMarkers == 3 &&
+                      s.markerMax == 8 && s.zeroMarkers == 1 && s.pointPeak == 40 &&
+                      s.start == a && s.end == c, "short final read corrupted a joined record")
         }
         try test("symlinked logs are not followed") { f in
             let dummy = f.base.appendingPathComponent("not-a-log")

@@ -83,6 +83,8 @@ import Foundation
         let wired = "S1 · USB 5 Gbps"
         let absent = "未检测到有线 S1"
         precondition(Device.advice(status: absent, link: .idle).contains("离线"))
+        precondition(Device.advice(status: absent, link: .idle).contains("实验性"))
+        precondition(Profile.tuned.summary.contains("USB 3 直连"))
         precondition(Device.advice(status: absent, link: .online).contains("已握手"))
         precondition(Device.advice(status: wired, link: .waiting).contains("等待"))
         precondition(Device.advice(status: wired, link: .idle).contains("启动"))
