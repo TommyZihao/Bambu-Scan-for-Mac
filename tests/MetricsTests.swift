@@ -288,6 +288,28 @@ private enum MetricsTests {
             try check(stats.backupWindow(base: f.base, since: since, now: stopped.addingTimeInterval(-0.5)) == nil,
                       "future pause was accepted")
             let later = "2028-02-29 10:00:02.250"
+            let offline = "[\(later)] [SubWinTools.cpp:SlotPauseScanTaskFinished:4143] Async scan pause finished: error_code=0, scan_status=8, online=false, home_blocked=false\n"
+            let disconnect = "[\(c)] [SubWinTools.cpp:PauseScanForDeviceDisconnect:3409] disconnect\n"
+            for text in [paused + offline, disconnect + paused, disconnect + paused + offline] {
+                try f.write(text, to:f.wine)
+                let interrupted = try f.stats()
+                try check(interrupted.interrupted && !interrupted.complete && interrupted.coverageAdvice != nil, "offline pause misclassified")
+                try check(stats.backupWindow(base:f.base,since:since,now:now) == nil, "late disconnect allowed a backup")
+            }
+            let delayed = status("2028-02-29 10:00:12.150", "7 to 8")
+            try f.write(delayed + offline.replacingOccurrences(of:later,with:"2028-02-29 10:00:12.500"), to:f.wine)
+            let lost = try f.stats()
+            try check(lost.paused && lost.interrupted && !lost.complete, "delayed disconnect was missed")
+            try f.write(delayed, to:f.wine)
+            let unknown = try f.stats()
+            try check(!unknown.paused && !unknown.complete, "unconfirmed long gap relaxed pause rules")
+            try f.write(paused + "[\(later)] [SubWinTools.cpp:PauseScanForDeviceDisconnect:3418] no disconnect pause needed for scan_status=8\n", to:f.wine)
+            let noAction = try f.stats()
+            try check(noAction.complete && !noAction.interrupted, "idle device event marked as interruption")
+            try f.write(offline.replacingOccurrences(of:later,with:"2028-02-29 09:59:59.000") + paused, to:f.wine)
+            let laterScan = try f.stats()
+            try check(!laterScan.interrupted && laterScan.complete, "previous disconnect carried into a new scan")
+            try check(stats.backupWindow(base:f.base,since:since,now:now) == expected, "old callback blocked new backup")
             try f.write(paused + status(later, "8 to 0"), to: f.wine)
             let historical = try f.stats()
             try check(historical.complete, "exit erased a finished scan")

@@ -19,10 +19,12 @@ struct ScanStats: Sendable {
     private(set) var zeroMarkers = -1
     private(set) var observedFailures = -1
     private(set) var paused = false
+    private(set) var interrupted = false
     private(set) var recentFPS: Double? = nil
     private(set) var trackingWarning: String? = nil
 
     var coverageAdvice: String? {
+        if interrupted { return "设备断开时触发了暂停。请先核对点云并保存项目，助手不会自动备份这段扫描。" }
         guard paused, !complete, frames > 0, matchedMarkers < frames else { return nil }
         if matchedMarkers < 0 {
             return "已暂停，缺少可核对的标记记录。请手动备份并保存项目。"
@@ -98,11 +100,17 @@ struct ScanStats: Sendable {
             var peak = -1, stopped = false, sawStatus = false
             var resumed = 0
             var currentPause: Bool?
+            var disconnectAt: Int?
+            var transitionAt: Int?
             var previousTransition: Int?
             let wine = root.appendingPathComponent("Logs/wine.log")
             let pointRead = tail(wine, root: root, cap: 12 << 20, unfinished: { currentPause = false }) { line in
                 let transition = line.has("Scan status changed from ")
                 let points = line.has("SlotUpdateScanPointCount:1704]")
+                if line.disconnectedPause, let ms = line.timestamp?.milliseconds,
+                   ms >= first, ms <= last + 15_000 {
+                    disconnectAt = ms
+                }
                 guard transition || points else { return true }
                 let status = transition ? line.scanStatus : nil
                 let time = line.timestamp?.milliseconds
@@ -110,8 +118,9 @@ struct ScanStats: Sendable {
                 // preserve historical statistics without keeping a project open.
                 if transition {
                     if currentPause == nil {
+                        transitionAt = time
                         currentPause = status?.from == 7 && status?.to == 8 &&
-                            time.map { (last...last + 5_000).contains($0) } == true
+                            time.map { (last...last + 15_000).contains($0) } == true
                     } else if currentPause == true && previousTransition == nil {
                         if status != nil, let time { previousTransition = time }
                         else { currentPause = false }
@@ -175,7 +184,12 @@ struct ScanStats: Sendable {
             // while another frame is still pending. Compare IDs, not counts.
             for id in duplicates { markers[id] = nil }
             let alignedLogs = matchRead && markers.count == ids.count && failed <= ids.count
-            let paused = coverage && pointRead && currentPause == true && (previousTransition ?? first) <= first
+            // Only a documented disconnect allows a delayed pause in the UI.
+            // Such a pause must never qualify for automatic backup.
+            let disconnected = (disconnectAt ?? -1) >= max(first, resumed)
+            let paused = coverage && pointRead && currentPause == true && (previousTransition ?? first) <= first &&
+                (disconnected || (transitionAt ?? Int.max) <= last + 5_000)
+            let interrupted = (stopped || paused) && disconnected
             var recentFirst = last, recentFrames = 0, recentZero = 0, zero = 0
             for (id, stamp) in ids {
                 let count = markers[id]
@@ -203,12 +217,12 @@ struct ScanStats: Sendable {
                              markerMax: matchRead ? high : -1,
                              failures: alignedLogs ? failed : -1,
                              pointPeak: pointRead ? peak : -1,
-                             complete: stopped && coverage && pointRead && alignedLogs,
+                             complete: stopped && coverage && pointRead && alignedLogs && !interrupted,
                              tailFailures: duration >= 10 && alignedLogs ? tailFailed : -1,
                              matchedMarkers: observed ? markers.count : -1,
                              zeroMarkers: observed ? zero : -1,
                              observedFailures: observed ? failed : -1,
-                             paused: paused, recentFPS: rate, trackingWarning: warning)
+                             paused: paused, interrupted: interrupted, recentFPS: rate, trackingWarning: warning)
         }
         return nil
     }
@@ -216,7 +230,7 @@ struct ScanStats: Sendable {
     /// Require a fresh 7 -> 8 transition from this scan. Always consult the live
     /// log, including on retries, because scanning may have since resumed.
     func backupWindow(base: URL, since: Date, now: Date = Date()) -> ClosedRange<Date>? {
-        guard frames > 0, start <= end else { return nil }
+        guard frames > 0, start <= end, !interrupted else { return nil }
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
         clock.calendar = Calendar(identifier: .gregorian)
@@ -233,6 +247,11 @@ struct ScanStats: Sendable {
         let wine = root.appendingPathComponent("Logs/wine.log")
         var pause: Date?
         let read = Self.tail(wine, root: root, cap: 12 << 20, requireLineEnd: true) { line in
+            // A late disconnect callback can follow the 7 -> 8 transition.
+            // Check again before publishing even when the UI has cached it.
+            if line.disconnectedPause {
+                guard let stamp = line.timestamp, stamp.text < start else { pause = nil; return false }
+            }
             guard line.has("Scan status changed from ") else { return true }
             guard let status = line.scanStatus, let stamp = line.timestamp else { pause = nil; return false }
             if pause != nil {
@@ -382,6 +401,10 @@ private struct LogLine {
         return nil
     }
     func has(_ key: StaticString) -> Bool { after(key) != nil }
+    var disconnectedPause: Bool {
+        (has("PauseScanForDeviceDisconnect:") && !has("no disconnect pause needed")) ||
+            (has("Async scan pause finished:") && has("scan_status=8, online=false"))
+    }
     var scanStatus: (from: Int, to: Int)? {
         guard let index = after("Scan status changed from ") else { return nil }
         let fields = String(decoding: bytes[index...], as: UTF8.self).split(whereSeparator: { $0.isWhitespace })

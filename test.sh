@@ -67,8 +67,10 @@ swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Insta
 build/test-journal
 swiftc -swift-version 5 -O -warnings-as-errors src/WiFiActivity.swift tests/WiFiActivityTests.swift -o build/test-wifi-activity
 build/test-wifi-activity
-swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared}.swift tests/InfraredTests.swift -o build/test-infrared
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/InfraredTests.swift -o build/test-infrared
 build/test-infrared
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/ScanRoundsTests.swift -o build/test-rounds
+build/test-rounds
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused
 build/test-paused
 ./bridge/usb/test.sh
@@ -77,3 +79,4 @@ build/test-paused
 ./bridge/ipc_writev_test.sh
 python3 -B tests/test_scan_windows.py
 python3 -B tests/test_live_profile.py
+python3 -B tests/test_scan_trials.py

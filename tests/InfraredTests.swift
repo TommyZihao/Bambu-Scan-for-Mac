@@ -1,4 +1,4 @@
-// swiftc -swift-version 5 src/Metrics.swift src/Infrared.swift tests/InfraredTests.swift -o "$TMPDIR/infrared-tests"
+// swiftc -swift-version 5 src/{Metrics,Infrared,ScanRounds}.swift tests/InfraredTests.swift -o "$TMPDIR/infrared-tests"
 // "$TMPDIR/infrared-tests"
 import Foundation
 
@@ -104,7 +104,9 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try check(active.canReuseBlueHistory, "fresh infrared input")
         try check(active.recentRate == 2 && active.rate == 2, "success message rate")
         try check(active.isActive && !active.complete && window(active) == nil, "active backup")
-        try check(stats(10399)?.warning == nil && stats(10400)?.warning != nil, "stalled log without appends")
+        try check(stats(7399)?.warning == nil && stats(7400)?.warning?.contains("没有新的匹配结果") == true,
+                  "early stall without new results")
+        try check(stats(7400)?.silentSeconds == 5 && active.silentSeconds == 0.1, "live silence clock")
         try check(stats(10400)?.recentRate == nil, "do not repeat stale rates")
         try check(stats(999) == nil, "clock before scan start")
         print("PASS active infrared, missing data, zero progress and stale success detection")
@@ -123,6 +125,7 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try cadence(done, 3, 500, 1)
         try check(!done.canReuseBlueHistory && done.cadenceCSV.hasSuffix(",3,500,1\n"), "cadence export after pause")
         try check(done.pointPeak == 42 && done.seconds == 1.55, "peak or scan duration")
+        try check(!done.combined && !done.interrupted && done.silentSeconds == nil, "ordinary online pause")
         guard let interval = window(done) else { throw Failure(description: "missing backup window") }
         try check(interval.lowerBound == time(1000) &&
                   abs(interval.upperBound.timeIntervalSince(time(18400))) < 0.0001, "backup window")
@@ -194,6 +197,122 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try write(paused, wine)
         try cadence(stats(10100), -1, -1, -1)
         print("PASS main-thread gaps including failures, recovery, exact threshold, invalid order and split appends")
+
+        let offline = line(11500, "[KernelDevice.cpp:OnDeivceStatus:123] Device offline. test")
+        let toolbar = line(11600, "[DeviceHomeSync] toolbar device status changed: online=false, scan_status=7")
+        let offlineAck = finished(12600).replacingOccurrences(of: "online=true", with: "online=false")
+        let offlineStop = status(12100, 7, 8)
+        let beforeAck = start + offline + pause(11520) + toolbar + offlineStop
+        let failures = match(1500, 0) + match(2600, 0, failure: true) + match(3000, 0, failure: true)
+        try write(start, wine)
+        try write(failures, plugin)
+        try check(stats(6500)?.warning?.contains("连续匹配失败") == true, "failures confused with no output")
+        try check(stats(7999)?.silentSeconds == 4.999 && stats(8000)?.silentSeconds == 5, "failed result timing")
+        try check(stats(8000)?.warning?.contains("没有新的匹配结果") == true, "no results after failures")
+        try append(match(8200, 1, recovered: true, image: 2600), plugin)
+        try check(stats(8250)?.silentSeconds == 0.05 && stats(8250)?.warning == nil, "recovery refreshes silence")
+        try write(failures, plugin)
+        try write(beforeAck, wine)
+        try check(stats(13000)?.state == .pausing && stats(13000)?.interrupted == false, "offline status alone")
+        try append(String(offlineAck.dropLast()), wine)
+        try check(stats(13000)?.interrupted == false, "partial offline acknowledgement")
+        try append("\n", wine)
+        guard let interrupted = stats(13000) else { throw Failure(description: "missing interrupted scan") }
+        try check(interrupted.paused && interrupted.interrupted && !interrupted.isActive &&
+                  !interrupted.combined && !interrupted.complete && !interrupted.canReuseBlueHistory,
+                  "offline acknowledgement confused with pending or successful pause")
+        try check(interrupted.silentSeconds == 8.5 && stats(40000)?.silentSeconds == 8.5,
+                  "offline gap must stop at first event and include failures")
+        try check(interrupted.warning?.contains("离线") == true && window(interrupted, now: 13000) == nil,
+                  "offline pause must not authorize a backup")
+        var safeTrigger = InfraredBackupTrigger()
+        try check(!safeTrigger.update(active, enabled: true, running: true) &&
+                  !safeTrigger.update(interrupted, enabled: true, running: true), "interruption trigger")
+        try write(start + pause(11520) + toolbar + offlineStop + offlineAck, wine)
+        try check(stats(13000)?.silentSeconds == 8.52, "pause request precedes toolbar offline")
+        try write(start + toolbar + offlineStop + offlineAck, wine)
+        try check(stats(13000)?.silentSeconds == 8.6, "toolbar fallback")
+        let conflict = toolbar.replacingOccurrences(of: "online=false", with: "online=false, online=true")
+        try write(start + conflict + offlineStop + offlineAck, wine)
+        try check(stats(13000)?.silentSeconds == nil, "ambiguous toolbar event timed the interruption")
+        try write(start + offlineStop + offlineAck, wine)
+        try check(stats(13000)?.interrupted == true && stats(13000)?.silentSeconds == nil,
+                  "inferred unobserved pause time")
+        for fault in [
+            start + offline + pause(11520) + offlineAck,
+            beforeAck + offlineAck.replacingOccurrences(of: "error_code=0", with: "error_code=1"),
+            beforeAck + offlineAck.replacingOccurrences(of: "online=false", with: "online=falseish"),
+            beforeAck + offlineAck.replacingOccurrences(of: "home_blocked=false", with: "online=true"),
+            beforeAck + offlineAck.replacingOccurrences(of: "scan_status=8", with: "scan_status=7"),
+            beforeAck + offlineAck.replacingOccurrences(of: "Async scan", with: "not Async scan"),
+            beforeAck + offlineAck.replacingOccurrences(of: stamp(12600), with: stamp(12000)),
+            beforeAck + finished(12600)
+        ] {
+            try write(fault, wine)
+            try check(stats(13000)?.interrupted == false && stats(13000)?.complete == false,
+                      "missing, malformed or contradictory offline callback")
+        }
+        print("PASS silent output vs failed tracking, explicit offline pause and backup veto")
+
+        let mixed = line(900, "scan_mode 5, curr_regist_mode 4, light_source_mode 2, laser_line_mode 0,")
+        let mixedStart = mixed + status(1000, 6, 7) + finished(1300, 7)
+        try write(mixedStart, wine)
+        try write(match(750, 0), plugin)
+        try check(stats() == nil, "prior speckle data leaked into combined mode")
+        try append(rows, plugin)
+        guard let combined = stats(2500) else { throw Failure(description: "missing combined scan") }
+        try check(combined.combined && !combined.canReuseBlueHistory && combined.successes == 3 &&
+                  combined.state == .scanning, "combined mode must be display-only")
+        try check(stats(7500)?.warning?.contains("红外") == false && stats(7500)?.warning?.contains("散斑") == false,
+                  "mode-specific stall wording")
+        try append(stopping + stop + ack, wine)
+        guard let mixedDone = stats() else { throw Failure(description: "missing combined pause") }
+        try check(mixedDone.combined && mixedDone.paused && !mixedDone.interrupted && !mixedDone.complete &&
+                  mixedDone.silentSeconds == nil && window(mixedDone) == nil, "combined mode auto-backup")
+        var displayOnly = InfraredBackupTrigger()
+        try check(!displayOnly.update(combined, enabled: true, running: true) &&
+                  !displayOnly.update(mixedDone, enabled: true, running: true), "combined trigger")
+        try write(mixedStart + offline + pause(11520) + toolbar + offlineStop + offlineAck, wine)
+        try check(stats(13000)?.combined == true && stats(13000)?.interrupted == true &&
+                  stats(13000)?.silentSeconds == 9.1, "combined offline result")
+        var rounds = ScanRounds()
+        rounds.observe(launch: launch, laser: nil, match: combined)
+        try check(rounds.rows.isEmpty, "active scan listed in pauses")
+        rounds.observe(launch: launch, laser: nil, match: stats(13000))
+        rounds.observe(launch: launch, laser: nil, match: mixedDone)
+        try check(rounds.rows.count == 1 && rounds.rows[0].mode == .blueCross &&
+                  rounds.csv.contains("blue_cross,") && rounds.csv.hasSuffix(",1,9.1\n") &&
+                  !rounds.csv.contains("2032") && rounds.rows[0].unit == "次/秒",
+                  "disconnect lost in comparison or incorrect unit")
+        try check(stats(13000)?.matchingCSV.hasSuffix(",blue_cross,1,9.1\n") == true &&
+                  done.matchingCSV.hasSuffix(",infrared,0,\n"), "mode-specific matching export")
+        var irRows = ScanRounds()
+        irRows.observe(launch: launch, laser: nil, match: done)
+        try check(irRows.csv.contains("infrared,1.55,,") && irRows.rows.first?.mode == .infrared,
+                  "infrared mode leaked into laser column")
+        try append(status(14000, 8, 7) + mode(14100), wine)
+        try append(match(14500, 0), plugin)
+        try check(stats(15000)?.combined == false && stats(15000)?.interrupted == false &&
+                  stats(15000)?.silentSeconds == 0.5, "previous mode or interruption survived rescan")
+        try write(rows, plugin)
+        for other in [
+            mixedStart.replacingOccurrences(of: "scan_mode 5", with: "scan_mode 2"),
+            mixedStart.replacingOccurrences(of: "scan_mode 5", with: "old_scan_mode 5"),
+            mixedStart.replacingOccurrences(of: "scan_mode 5", with: "scan_mode 5, scan_mode 4"),
+            mixedStart.replacingOccurrences(of: "light_source_mode 2", with: "light_source_mode 1"),
+            mixedStart.replacingOccurrences(of: "laser_line_mode 0", with: "laser_line_mode -1"),
+            mixedStart + mode(2000, infrared: false)
+        ] {
+            try write(other, wine)
+            try check(stats() == nil, "unrelated or ambiguous mode accepted as combined")
+        }
+        try write(mixedStart, wine)
+        try write(line(2200, "laser3d num(src) = 10, frame id = 1"), laser)
+        try check(stats() == nil, "combined mode shadowed an active laser scan")
+        try fm.removeItem(at: laser)
+        try write(mode(1000) + status(5000, 6, 7) + mixed.replacingOccurrences(of: stamp(900), with: stamp(8500)), wine)
+        try check(stats(9000) == nil, "late combined setting left stale infrared state visible")
+        print("PASS 5/2/0 display-only mode, no old data, normal laser precedence and rescan")
 
         try write(allRows, plugin)
         for broken in [

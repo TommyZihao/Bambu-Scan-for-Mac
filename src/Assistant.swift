@@ -50,6 +50,10 @@ struct Dashboard: View {
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true {
             return "S1 已无线连接。扫描前请收起 Wi-Fi 菜单，并离开系统设置的 Wi-Fi 页面。保存后再切回原网络。"
         }
+        if model.running, model.link != .online, model.wiredID == nil,
+           model.showingInfrared ? model.infrared?.interrupted == true : model.stats?.interrupted == true {
+            return "上次扫描遇到设备断连。请先确认暂停并保存项目，待设备空闲后用 USB 3 数据线直连 Mac。"
+        }
         if model.link != .online, model.connection?.error == .hotspot {
             return "热点连接曾报错。保持 Bambu Scan 打开，从 Mac 的 Wi-Fi 菜单选中自己的 S1 热点，再等待设备上线。"
         }
@@ -182,7 +186,7 @@ struct Dashboard: View {
                 Text("1. 在 Bambu Scan 暂停并等写入结束，再点“备份最近项目”。")
                 Text("2. 点击“从备份恢复”，选择含 project.bspr 的项目文件夹。")
                 Text("3. 从 Bambu Scan 打开 D 盘中新建的 S1-Work 副本。保留备份原件。")
-                Text("蓝光和红外自动备份都需要明确的暂停记录。日志不全、文件未写完或项目不唯一时，保存后请手动备份。")
+                Text("自动备份需要明确的正常暂停记录。蓝光交叉混合跟踪、断连或日志不全时，请保存后手动备份。")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
         } else {
@@ -268,13 +272,13 @@ struct Dashboard: View {
             HistoryCard(title:"扫描进程 CPU",unit:"%",color:mint,samples:model.history.samples,field:\.cpu,minimumScale:100)
             HistoryCard(title:"整机 GPU",unit:"%",color:.cyan,samples:model.history.samples,field:\.gpu,minimumScale:100)
             HistoryCard(title:"常驻内存合计",unit:"GiB",color:.purple,samples:model.history.samples,field:\.gib,minimumScale:Double(Runtime.ram))
-            HistoryCard(title:model.showingInfrared ? "红外匹配" : "蓝光输入",unit:model.showingInfrared ? "次/秒" : "FPS",
-                        color:.orange,samples:model.history.samples,field:\.input,minimumScale:model.showingInfrared ? 16 : 60)
+            HistoryCard(title:model.showingInfrared ? "成功匹配" : "蓝光输入",unit:model.showingInfrared ? "次/秒" : "FPS",
+                        color:.orange,samples:model.history.samples,field:\.input,minimumScale:model.showingInfrared ? (model.infrared?.combined == true ? 20 : 16) : 60)
         }
         if let warning = model.flowWarning {
             Label(warning,systemImage:"viewfinder.circle").foregroundStyle(.orange).font(.callout)
         } else {
-            Text("CPU 每核计 100%，共享内存可能重复计入。" + (model.showingInfrared ? "红外曲线统计近期成功匹配消息，暂停或无新记录时留空。" : "输入按近 2 秒激光帧估算，暂停或无新数据时留空。"))
+            Text("CPU 每核计 100%，共享内存可能重复计入。" + (model.showingInfrared ? "曲线统计近期成功匹配消息，暂停或无新记录时留空。" : "输入按近 2 秒激光帧估算，暂停或无新数据时留空。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -349,7 +353,8 @@ struct Dashboard: View {
             }
         }
         Panel {
-            Label("S1 热点测试准备",systemImage:"wifi").font(.headline)
+            Label("推荐 USB 3 直连 · 热点仍在测试",systemImage:"cable.connector").font(.headline)
+            Text("长时间扫描优先使用原装数据线直连 Mac，等待 Bambu Scan 显示在线。下面的步骤仅用于无线测试。").font(.callout)
             Text("设备空闲时拔掉 USB。保持 Bambu Scan 打开，从菜单栏加入 S1 热点。收起网络列表并离开系统设置的 Wi-Fi 页面，等软件显示在线后再扫。期间可能无法上网，保存后请手动切回原网络。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
@@ -359,17 +364,24 @@ struct Dashboard: View {
         let phase: String = switch ir.state {
         case .scanning: "扫描中"
         case .pausing: "正在暂停"
-        case .paused: "已暂停"
+        case .paused: ir.interrupted ? "断连后已暂停" : "已暂停"
         case .ended: "历史记录"
         }
         return VStack(alignment:.leading, spacing:10) {
             HStack {
-                Label("红外散斑 · " + phase, systemImage:"viewfinder").font(.headline)
+                Label((ir.combined ? "蓝光交叉 · " : "红外散斑 · ") + phase, systemImage:"viewfinder").font(.headline)
                 Text(String(ir.start.dropLast(4))).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 Button("备份最近项目") { model.backup() }
                     .disabled(ir.isActive || model.busy || model.backingUp || !model.installed)
-                Button("导出统计…") { model.save(ir.cadenceCSV, name:"S1-infrared.csv") }
+                Button("导出统计…") { model.save(ir.matchingCSV, name:"S1-matching.csv") }
+            }
+            if ir.combined {
+                Text("纹理 / 几何 / 标记点 · 此处按成功匹配次数统计，无法换算激光输入帧率。保存后请手动备份。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            if ir.interrupted, let n = ir.silentSeconds {
+                Text("设备离线前约 \(String(format:"%.2f",n)) 秒未见新的匹配结果。").font(.callout).foregroundStyle(.orange)
             }
             HStack(spacing:10) {
                 stat("时长（秒）",String(format:"%.1f",ir.seconds))
@@ -397,7 +409,7 @@ struct Dashboard: View {
     private func infrared(_ reading: SpeckleStatus) -> some View {
         VStack(alignment:.leading, spacing:8) {
             HStack {
-                Label("最近一次红外散斑匹配",systemImage:"viewfinder").font(.headline)
+                Label("最近一次匹配记录",systemImage:"viewfinder").font(.headline)
                 Text(String(reading.timestamp.dropLast(4))).foregroundStyle(.secondary).font(.caption).monospacedDigit()
                 Spacer()
                 Button("备份最近项目") { model.backup() }
@@ -409,12 +421,42 @@ struct Dashboard: View {
         }
     }
 
+    private var roundComparison: some View {
+        let rows = model.rounds.rows
+        return Panel {
+            HStack {
+                Label("本次暂停对比",systemImage:"tablecells").font(.headline)
+                Spacer()
+                Button("导出对比…") { model.save(model.rounds.csv, name:"S1-rounds.csv") }
+            }
+            Grid(alignment:.leading, horizontalSpacing:18, verticalSpacing:7) {
+                GridRow {
+                    Text("轮次"); Text("统计项"); Text("时长"); Text("速率")
+                    Text("失败消息"); Text("点云峰值"); Text("暂停")
+                }.foregroundStyle(.secondary)
+                ForEach(Array(rows.indices.suffix(5).reversed()), id:\.self) { i in
+                    let r = rows[i]
+                    GridRow {
+                        Text("\(i+1)"); Text(r.label)
+                        Text(r.seconds < 0 ? "—" : String(format:"%.1f 秒",r.seconds))
+                        Text(r.rate.map { String(format:"%.2f ",$0) + r.unit } ?? "—")
+                        Text(value(r.failures)); Text(value(r.peak))
+                        Text(r.interrupted ? "遇到断连" : "已暂停").foregroundStyle(r.interrupted ? .orange : Color.primary)
+                    }
+                }
+            }.font(.callout).monospacedDigit()
+            Text("显示最近 5 段，本次启动最多保留 12 段。每 3 秒检查一次，短暂停可能漏记。蓝光输入帧率和匹配次数不能直接比较。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
     @ViewBuilder private var qualityPage: some View {
         if let ir = model.infrared { Panel { infraredDetails(ir) } }
         else if let current = model.recentInfrared { Panel { infrared(current) } }
+        if !model.rounds.rows.isEmpty { roundComparison }
         Panel {
             HStack {
-                Text(model.showingInfrared ? "蓝光历史记录" : "最近一段蓝光扫描").font(.headline)
+                Text(model.showingInfrared ? "激光帧历史记录" : "最近一段激光输入").font(.headline)
                 Spacer()
                 if model.analyzing { ProgressView().controlSize(.small) }
                 Button("重新分析") {model.loadQuality(force:true)}.disabled(model.analyzing)
@@ -602,7 +644,7 @@ struct Dashboard: View {
                     .fixedSize(horizontal:false,vertical:true)
             }.foregroundStyle(.secondary).font(.callout)
         } else {
-            Text("暂无可读的蓝光帧或红外匹配记录。扫描后可在这里查看统计。")
+            Text("暂无可读的蓝光帧或匹配记录。扫描后可在这里查看统计。")
                 .foregroundStyle(.secondary).padding(.vertical,16)
         }
     }

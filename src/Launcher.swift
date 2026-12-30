@@ -26,7 +26,7 @@ enum Launcher {
     /// Maintenance commands deliberately never download or install applications.
     @MainActor static func commandLine() {
         let args = CommandLine.arguments
-        guard args.count == 2, ["--check","--connection","--infrared","--ir-cadence","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
+        guard args.count == 2, ["--check","--connection","--infrared","--ir-cadence","--matching","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
         do {
             if args[1] == "--connection" {
                 let launch = Runtime.startTime(of: Runtime.activeApp)
@@ -42,11 +42,13 @@ enum Launcher {
                 print(ConnectionSnapshot(device:device.description, link:observation.state, evidence:facts, hints:hints).summary)
                 exit(0)
             }
-            if args[1] == "--infrared" || args[1] == "--ir-cadence" {
+            if ["--infrared", "--ir-cadence", "--matching"].contains(args[1]) {
                 let launch = Runtime.startTime(of: Runtime.activeApp)
                 guard let ir = InfraredMonitor().recent(base: Runtime.base, since: launch) else {
-                    throw HelperFailure("暂无可核对的红外散斑扫描区间。")
+                    throw HelperFailure("暂无可核对的红外散斑或蓝光交叉混合跟踪记录。")
                 }
+                if args[1] == "--matching" { print(ir.matchingCSV, terminator:""); exit(0) }
+                guard !ir.combined else { throw HelperFailure("最近一段为蓝光交叉混合跟踪，请用 --matching。") }
                 print(args[1] == "--ir-cadence" ? ir.cadenceCSV : ir.csv, terminator:"")
                 exit(0)
             }
@@ -55,8 +57,8 @@ enum Launcher {
                 exit(0)
             }
             if args[1] == "--speckle" {
-                guard let status = SpeckleStatus.recent(base:Runtime.base) else {throw HelperFailure("暂无可核对的红外散斑匹配记录。")}
-                print("最近一次红外散斑匹配成功记录的帧索引为 \(status.index)。无法据此确认保存帧数或项目完整性。")
+                guard let status = SpeckleStatus.recent(base:Runtime.base) else {throw HelperFailure("暂无可核对的匹配记录。")}
+                print("最近一次匹配成功记录的帧索引为 \(status.index)。无法据此确认保存帧数或项目完整性。")
                 exit(0)
             }
             if args[1] == "--quality" {

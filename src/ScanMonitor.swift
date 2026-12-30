@@ -100,10 +100,11 @@ final class ScanMonitor: @unchecked Sendable {
                 guard prior.hashValue == old.boundary else { return false }
                 let start = prior.lastIndex(of: 10).map { $0 + 1 } ?? 0
                 let lines = bytes[start...]
-                guard lines.range(of: Data("Scan status changed from ".utf8)) == nil else { return false }
+                guard lines.range(of: Data("Scan status changed from ".utf8)) == nil,
+                      lines.range(of: Data("PauseScanForDeviceDisconnect:".utf8)) == nil,
+                      lines.range(of: Data("Async scan pause".utf8)) == nil else { return false }
                 if infraredHistory {
-                    return lines.range(of: Data("light_source_mode ".utf8)) == nil &&
-                        lines.range(of: Data("Async scan pause".utf8)) == nil
+                    return lines.range(of: Data("light_source_mode ".utf8)) == nil
                 }
                 return lines.range(of: Data("SlotUpdateScanPointCount:".utf8)) == nil
             } catch { return false }

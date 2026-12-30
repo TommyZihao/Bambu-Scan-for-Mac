@@ -15,6 +15,13 @@ struct InfraredStats: Equatable, Sendable {
     /// estimate of camera FPS or packet loss. A long gap is strictly > 200 ms.
     let longGaps, longestGapMS, peakFailures: Int
     let canReuseBlueHistory: Bool
+    /// Only a successful, explicitly offline pause acknowledgement sets this.
+    let interrupted: Bool
+    /// Speckle results in the distinct 5/2/0 mode are for display only.
+    let combined: Bool
+    /// Time since the last result of either kind. An interrupted pause freezes
+    /// this at the first observed offline event or pause request.
+    let silentSeconds: Double?
     let seconds: Double
     let rate, recentRate: Double?
     let state: InfraredState
@@ -25,6 +32,9 @@ struct InfraredStats: Equatable, Sendable {
     fileprivate let session: String
     var identity: String { start }
     var paused: Bool { state == .paused }
+    // An earlier confirmed pause can remain in a comparison after the user
+    // finishes a project. It must not make the project eligible for backup.
+    var hasPauseRecord: Bool { confirmed != nil }
     var isActive: Bool { state == .scanning || state == .pausing }
 
     var csv: String {
@@ -45,7 +55,7 @@ struct InfraredStats: Equatable, Sendable {
 
     /// Recheck fresh source files before each backup, including delayed retries.
     func backupWindow(base: URL, since launch: Date, now: Date = Date()) -> ClosedRange<Date>? {
-        guard complete, paused, let confirmed, launch <= began,
+        guard complete, paused, !interrupted, !combined, let confirmed, launch <= began,
               (0...90).contains(now.timeIntervalSince(confirmed)),
               let fresh = InfraredMonitor().recent(base: base, since: launch, now: now, force: true),
               fresh.complete, fresh.paused, fresh.session == session,
@@ -71,7 +81,7 @@ struct InfraredBackupTrigger {
             // a delayed plugin write completed after opening the assistant.
             consumed = first && !stats.isActive
         }
-        guard !consumed, stats.paused, stats.complete else { return false }
+        guard !consumed, stats.paused, stats.complete, !stats.interrupted, !stats.combined else { return false }
         consumed = true
         return true
     }
@@ -100,7 +110,8 @@ final class InfraredMonitor: @unchecked Sendable {
         }
         guard readWine else { return nil }
         let scan = wine.value
-        guard let start = scan.begin, start >= floor, start <= nowMS, scan.infrared else { return nil }
+        guard let start = scan.begin, start >= floor, start <= nowMS,
+              scan.infrared || scan.combined else { return nil }
         let folders = ScanStats.sessions(root: root)
         guard let dir = folders.first,
               dir.path == dir.resolvingSymlinksInPath().path,
@@ -120,6 +131,12 @@ final class InfraredMonitor: @unchecked Sendable {
             value.consume(line, clock: self.clock, start: start)
         }
         let m = matches.value
+        let noLaser = !laser.value.invalid && ((laserRead && laser.complete) || laser.absent)
+        let reliable = read && wine.complete && matches.complete &&
+            m.orderedResults(through: min(nowMS, scan.exit ?? nowMS))
+        // A mode setting alone does not identify a speckle scan. A previous
+        // session, an empty plugin or concurrent laser input cannot qualify.
+        if scan.combined && !(reliable && noLaser) { return nil }
         let live = launch != nil
         let state: InfraredState = live ? scan.state : .ended
         let first = m.firstSuccess
@@ -132,15 +149,28 @@ final class InfraredMonitor: @unchecked Sendable {
             rate = Double(m.successes - 1) * 1000 / Double(last - first)
         }
         let recent = state == .scanning ? m.recentRate(now: nowMS) : nil
+        let interrupted = scan.interrupted && (pause ?? Int.max) <= nowMS
+        let silenceEnd = interrupted ? scan.silenceEnd : (state == .scanning ? nowMS : nil)
+        let silence: Double?
+        if reliable, let last = m.last, let silenceEnd, silenceEnd >= last {
+            silence = Double(silenceEnd - last) / 1000
+        } else { silence = nil }
         let warning: String?
-        if state == .pausing && (scan.pauseError || nowMS - (scan.request ?? scan.exit ?? nowMS) >= 8_000) {
+        if state == .paused && interrupted {
+            warning = "设备离线时扫描已暂停。本段不会自动备份，请先在 Bambu Scan 核对并保存项目。"
+        } else if state == .pausing && (scan.pauseError || nowMS - (scan.request ?? scan.exit ?? nowMS) >= 8_000) {
             warning = "暂停尚未完成。请保持连接，等待软件确认，避免强制退出。"
+        } else if state == .scanning, let silence, silence >= 5 {
+            warning = "至少 5 秒没有新的匹配结果。请检查预览和设备连接，日志也可能延迟。"
+        } else if state == .scanning && reliable && m.streak >= 2 &&
+                    nowMS - (m.lastSuccess ?? start) >= 5_000 {
+            warning = "仍有匹配结果，但连续匹配失败。请放慢移动，回到已扫位置等待识别。"
         } else if state == .scanning && nowMS - start >= 8_000 && first == nil {
-            warning = "开始扫描后仍未看到红外匹配成功记录。请核对预览和设备连接。"
+            warning = "开始扫描后仍未看到匹配成功记录。请核对预览和设备连接。"
         } else if state == .scanning, let last = m.lastSuccess, nowMS - last >= 8_000 {
-            warning = "红外匹配已超过 8 秒没有新增成功记录。请回到已扫位置核对跟踪。"
+            warning = "近 8 秒未见匹配成功记录。请核对预览和跟踪状态。"
         } else if state == .paused && first == nil {
-            warning = "已暂停，未看到红外匹配成功记录。请先核对扫描结果。"
+            warning = "已暂停，未看到匹配成功记录。请先核对扫描结果。"
         } else {
             warning = nil
         }
@@ -148,12 +178,9 @@ final class InfraredMonitor: @unchecked Sendable {
         // match events, however, must belong to this launch and this interval.
         let evidence = state == .paused && scan.validPause(now: nowMS) &&
             m.validInterval(start: start, exit: scan.exit) && read &&
-            wine.complete && matches.complete && !laser.value.invalid &&
-            ((laserRead && laser.complete) || laser.absent) &&
+            wine.complete && matches.complete && noLaser &&
             wine.unchanged && matches.unchanged && laser.unchanged &&
             ScanStats.sessions(root: root).first == dir
-        let reliable = read && wine.complete && matches.complete &&
-            m.orderedResults(through: min(nowMS, scan.exit ?? nowMS))
         return InfraredStats(start: clock.text(start), end: clock.text(end),
                              timestamp: m.lastSuccess.map(clock.text), index: m.index,
                              successes: read ? m.successes : -1, failures: read ? m.failures : -1,
@@ -161,8 +188,8 @@ final class InfraredMonitor: @unchecked Sendable {
                              longGaps: reliable && m.longestGapMS >= 0 ? m.longGaps : -1,
                              longestGapMS: reliable ? m.longestGapMS : -1,
                              peakFailures: reliable ? m.peakFailures : -1,
-                             canReuseBlueHistory: live && scan.confirmedActive && reliable &&
-                                !laser.value.invalid && ((laserRead && laser.complete) || laser.absent),
+                             canReuseBlueHistory: live && scan.confirmedActive && reliable && noLaser,
+                             interrupted: interrupted, combined: scan.combined, silentSeconds: silence,
                              seconds: duration, rate: rate, recentRate: recent,
                              state: state, warning: warning, complete: evidence,
                              began: IRClock.date(start), confirmed: pause.map(IRClock.date),
@@ -178,15 +205,24 @@ private struct IRLaser {
 private struct IRScan {
     var begin, request, exit, confirmed: Int?
     var peak = -1
-    var infrared = false
     var pauseError = false
-    private var mode: Bool?
+    private enum Mode { case infrared, combined, other }
+    private var mode = Mode.other
+    private var activeMode = Mode.other
+    private var lostAt: Int?
+    private(set) var interrupted = false
+    var silenceEnd: Int? {
+        if let lostAt, let request { return min(lostAt, request) }
+        return lostAt ?? request
+    }
+    var infrared: Bool { activeMode == .infrared }
+    var combined: Bool { activeMode == .combined && confirmedMode }
     private var modeAt: Int?
     private var confirmedMode = false
     private var invalid = false
     private var ended = false
     private var lastState = 0
-    var confirmedActive: Bool { confirmedMode && !invalid && state == .scanning }
+    var confirmedActive: Bool { infrared && confirmedMode && !invalid && state == .scanning }
     var state: InfraredState {
         if ended { return .ended }
         if confirmed != nil { return .paused }
@@ -201,7 +237,8 @@ private struct IRScan {
         let asking = line.has("PauseScan:") && line.has("Pause scan.")
         let finished = line.has("Async scan pause finished:")
         let timeout = line.has("Wait scan pause timeout")
-        let lost = line.has("[DeviceHomeSync] toolbar device status changed:") && line.has("online=false")
+        let toolbarLoss = line.has("[DeviceHomeSync] toolbar device status changed:") && line.has("online=false")
+        let lost = toolbarLoss || line.kernelOffline
         guard status || setting || point || asking || finished || timeout || lost else { return }
         guard let t = clock.time(line) else { if !point { invalid = true }; return }
         guard t >= floor else { return }
@@ -211,13 +248,21 @@ private struct IRScan {
             return
         }
         if setting {
-            let ir = line.number("light_source_mode ") == 0 &&
-                line.number("laser_line_mode ", signed: true) == -1
-            mode = ir
+            let light = line.modeValue("light_source_mode ")
+            let laser = line.modeValue("laser_line_mode ")
+            if light == 0 && laser == -1 { mode = .infrared }
+            else if light == 2 && laser == 0 && line.modeValue("scan_mode ") == 5 { mode = .combined }
+            else { mode = .other }
             modeAt = t
             if let begin, t >= begin {
-                if !ir { infrared = false; invalid = true }
-                else if t - begin <= 3_000 && !invalid { infrared = true; confirmedMode = true }
+                let atStart = t - begin <= 3_000 && !invalid
+                if mode == .other || (activeMode != mode && (confirmedMode || !atStart)) {
+                    activeMode = .other
+                    invalid = true
+                } else if atStart {
+                    activeMode = mode
+                    confirmedMode = true
+                }
             }
             return
         }
@@ -234,8 +279,8 @@ private struct IRScan {
                 self = IRScan()
                 mode = oldMode
                 modeAt = oldTime
-                infrared = oldMode == true
-                confirmedMode = infrared && oldTime.map { (0...3_000).contains(t - $0) } == true
+                activeMode = oldMode
+                confirmedMode = oldMode != .other && oldTime.map { (0...3_000).contains(t - $0) } == true
                 begin = t
                 invalid = reversed
             } else if begin != nil {
@@ -254,17 +299,27 @@ private struct IRScan {
         } else if finished {
             // The same SDK callback also reports a successful *start* (7).
             if line.number("scan_status=") == 7 && request == nil && exit == nil { return }
-            if let end = line.after("Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false"),
+            if line.offlinePause, let exit, exit >= (request ?? begin), t >= exit, confirmed == nil {
+                confirmed = t
+                interrupted = true
+                invalid = true
+            } else if let end = line.after("Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false"),
                end == line.bytes.count || (end + 1 == line.bytes.count && line.bytes[end] == 13),
                exit != nil && confirmed == nil {
                 confirmed = t
             } else { pauseError = true; invalid = true }
         } else if timeout { pauseError = true; invalid = true }
-        else if lost { invalid = true }
+        else if lost {
+            // A malformed toolbar event still vetoes backup, but cannot
+            // establish the endpoint of a measured silence.
+            if lostAt == nil && exit == nil && (!toolbarLoss || line.toolbarOffline) { lostAt = t }
+            invalid = true
+        }
     }
 
     func validPause(now: Int) -> Bool {
-        guard confirmedMode, !invalid, !ended, let begin, let request, let exit, let confirmed else { return false }
+        guard infrared, confirmedMode, !interrupted, !invalid, !ended,
+              let begin, let request, let exit, let confirmed else { return false }
         return begin <= request && request <= exit && exit <= confirmed && confirmed <= now &&
             confirmed - request <= 15_000 && now - confirmed <= 90_000
     }
@@ -275,7 +330,7 @@ private struct IRMatches {
     var index = -1, successes = 0, failures = 0
     private(set) var longGaps = 0, longestGapMS = -1, peakFailures = -1
     private var mainTime, mainImage: Int?
-    private var streak = 0
+    private(set) var streak = 0
     private var ambiguous = false
     private var stalled = false
     private var invalid = false
@@ -422,6 +477,39 @@ private struct IRLine {
         return base.distance(to: UnsafeRawPointer(match)) + n
     }
     func has(_ text: StaticString) -> Bool { after(text) != nil }
+
+    func modeValue(_ key: StaticString) -> Int? {
+        guard let pos = after(key), pos > key.utf8CodeUnitCount,
+              [9, 32, 44].contains(bytes[pos - key.utf8CodeUnitCount - 1]),
+              !IRLine(bytes: .init(rebasing: bytes[pos...])).has(key) else { return nil }
+        return number(key, signed: true)
+    }
+
+    var toolbarOffline: Bool {
+        guard let start = after("[DeviceHomeSync] toolbar device status changed:") else { return false }
+        let fields = String(decoding: bytes[start...], as: UTF8.self).split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.hasPrefix("online=") }
+        return fields == ["online=false"]
+    }
+
+    var kernelOffline: Bool {
+        guard let start = after("[KernelDevice.cpp:OnDeivceStatus:") else { return false }
+        var i = start
+        while i < bytes.count && (48...57).contains(bytes[i]) { i += 1 }
+        return i > start && bytes[i...].starts(with: "] Device offline.".utf8)
+    }
+
+    var offlinePause: Bool {
+        let message: StaticString = "Async scan pause finished: error_code=0, scan_status=8, online=false"
+        guard let start = after(message), start >= message.utf8CodeUnitCount + 2,
+              bytes[start - message.utf8CodeUnitCount - 2] == 93,
+              bytes[start - message.utf8CodeUnitCount - 1] == 32,
+              !has(".cpp:") || has("[SubWinTools.cpp:SlotPauseScanTaskFinished:") else { return false }
+        let end = bytes.last == 13 ? bytes.count - 1 : bytes.count
+        let tail = bytes[start..<end]
+        return tail.isEmpty || tail.elementsEqual(", home_blocked=false".utf8) ||
+            tail.elementsEqual(", home_blocked=true".utf8)
+    }
 
     func matchFields(failed: Bool) -> (image: Int, index: Int)? {
         guard let image = number("color_image_frame_id:"),

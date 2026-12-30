@@ -18,6 +18,7 @@ final class ScanModel: ObservableObject {
         return speckle
     }
     @Published private(set) var infrared: InfraredStats?
+    @Published private(set) var rounds = ScanRounds()
     var showingInfrared: Bool { infrared != nil || recentInfrared != nil }
     @Published private(set) var storage = StorageStatus(bytes: -1)
     @Published private(set) var flowWarning: String?
@@ -211,11 +212,15 @@ final class ScanModel: ObservableObject {
                 self.updateWiFiStatus()
                 self.storage = storage
                 let previouslyIR = self.showingInfrared
+                let previouslyCombined = self.infrared?.combined
                 self.stats = stats
                 if self.speckle != speckle { self.speckle = speckle }
                 self.infrared = currentIR
                 let usingIR = self.showingInfrared
-                if previouslyIR != usingIR { self.history.resetInput() }
+                if previouslyIR != usingIR || previouslyCombined != currentIR?.combined { self.history.resetInput() }
+                var updatedRounds = self.rounds
+                updatedRounds.observe(launch: launch, laser: usingIR || blue.historyOnly ? nil : stats, match: currentIR)
+                if self.rounds != updatedRounds { self.rounds = updatedRounds }
                 let finished = stats?.complete == true || stats?.paused == true
                 self.history.update(now: sampled, launch: launch, live: live,
                     end: usingIR ? self.infrared?.timestamp : stats?.end,
