@@ -23,7 +23,7 @@ if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then
     SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 fi
 patch -s -p1 -o "$WORK/cudart64_12_unix.c" source/cudart64_12_unix.c <fairshare.patch
-[[ "$(git hash-object "$WORK/cudart64_12_unix.c")" == 'b716c8b104fb7102a26d04af34741b7c988db829' ]] || { echo "Unexpected PR #26 source" >&2; exit 1; }
+[[ "$(git hash-object "$WORK/cudart64_12_unix.c")" == 'ca0fa9691a6328a7f3315a37fddd6d4e1556bf28' ]] || { echo "Unexpected macport fairshare source" >&2; exit 1; }
 
 build_library() {
     clang -arch x86_64 -O2 -Wall -Wextra -dynamiclib -Isource -isysroot "$SDK" -mmacosx-version-min=26.0 \
