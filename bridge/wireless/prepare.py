@@ -20,6 +20,30 @@ def stage(upstream, output):
     text = src.read_text()
     for anchor, replacement in [
         ('#include "bs_wlan.h"', '#include "bs_wlan.h"\n#include "association.h"'),
+        # Each CoreWLAN getter can involve IPC. Use request-local values for
+        # the interface report only, never cached association credentials.
+        ('''    BOOL connected = (iface.ssid != nil || iface.wlanChannel != nil);''',
+         '''    NSString *ssid = iface.ssid;
+    CWChannel *channel = iface.wlanChannel;
+    BOOL connected = (ssid != nil || channel != nil);'''),
+        ('iface.wlanChannel ? (uint32_t)iface.wlanChannel.channelNumber : 0u',
+         '(uint32_t)channel.channelNumber'),
+        ('''    if (iface.ssid && iface.ssid.length > 0) {
+        bs_copy_cstr(out->current_ssid, sizeof(out->current_ssid), iface.ssid);
+    } else if (iface.ssidData && iface.ssidData.length > 0) {
+        size_t n = iface.ssidData.length;''',
+         '''    NSData *raw = ssid.length ? nil : iface.ssidData;
+    if (ssid.length > 0) {
+        bs_copy_cstr(out->current_ssid, sizeof(out->current_ssid), ssid);
+    } else if (raw.length > 0) {
+        size_t n = raw.length;'''),
+        ('memcpy(out->current_ssid, iface.ssidData.bytes, n);',
+         'memcpy(out->current_ssid, raw.bytes, n);'),
+        ('bs_parse_mac(iface.hardwareAddress, out->hw_mac);', 'bs_parse_mac(hw, out->hw_mac);'),
+        ('bs_is_location_authorized() || (iface.ssid && iface.ssid.length > 0)',
+         'bs_is_location_authorized() || ssid.length > 0'),
+        ('if (connected && (!iface.ssid || iface.ssid.length == 0))',
+         'if (connected && ssid.length == 0)'),
         ('    NSError *err = nil;\n    NSSet<CWNetwork *> *nets = [iface scanForNetworksWithName:targetSsid\n',
          '''    BOOL full = req_len == sizeof(BsWlanScanReq) && ((const BsWlanScanReq *)req)->ssid_len == 0 &&
                 ((const BsWlanScanReq *)req)->reserved == 0;

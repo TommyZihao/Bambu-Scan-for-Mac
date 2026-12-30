@@ -348,6 +348,8 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
             paused + status(3500, 8, 9), paused + "unfinished",
             paused + line(3700, "Scan status changed from 8 to !"),
             paused + line(3700, "[DeviceHomeSync] toolbar device status changed: online=false"),
+            paused.replacingOccurrences(of: "Async scan pause", with: "unrelated Async scan pause"),
+            paused.replacingOccurrences(of: "SubWinTools.cpp:SlotPauseScanTaskFinished:", with: "Other.cpp:Note:"),
             paused.replacingOccurrences(of: "online=true", with: "online=false"),
             paused.replacingOccurrences(of: "home_blocked=false", with: "home_blocked=true"),
             paused.replacingOccurrences(of: "home_blocked=false", with: "home_blocked=false, error_code=1"),
@@ -454,5 +456,77 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         try write(allRows, plugin)
         try check(stats() == nil, "split overlapping laser row failed to block matching history")
         print("PASS multi-block reads, partial appends, boundary rewrites and oversized suffixes")
+
+        try fm.removeItem(at: laser)
+        let resume = status(3650, 8, 6) + mode(3900) + status(4000, 6, 7)
+        let secondStop = point(4600, 110) + pause(5100) + status(5200, 7, 8) + finished(5400)
+        let preJump = match(4100, 4) + match(4350, 4, failure: true) + match(4570, 6)
+        let continued = preJump + match(4700, 7)
+        try write(paused + resume, wine)
+        try write(allRows + preJump, plugin)
+        try cadence(stats(), -1, -1, -1)
+        try append(match(4700, 7), plugin)
+        let liveResume = stats()
+        try cadence(liveResume, 2, 250, 1)
+        try check(liveResume?.hasConfirmedLiveMatches == false && liveResume?.successes == 3,
+                  "an interior sequence skip cannot imply an extra success or verify the stream")
+        try append(secondStop, wine)
+        guard let second = stats(5700) else { throw Failure(description: "missing resumed pause") }
+        try cadence(second, 2, 250, 1)
+        try check(second.hasPauseRecord && !second.complete && window(second, now: 5700) == nil,
+                  "observed cadence weakened backup evidence")
+        var resumeTrigger = InfraredBackupTrigger()
+        try check(!resumeTrigger.update(liveResume, enabled: true, running: true) &&
+                  !resumeTrigger.update(second, enabled: true, running: true), "index gap triggered backup")
+        try check(second.priorRounds.count == 1 && second.priorRounds.first?.start == done.start,
+                  "a short but acknowledged pause was lost")
+        var recovered = ScanRounds()
+        recovered.observe(launch: launch, laser: nil, match: second)
+        try check(recovered.rows.map(\.failures) == [2, 1] && recovered.rows.map(\.longGaps) == [3, 2],
+                  "cold replay omitted a pause or included a gap between rounds")
+        let newMode = mixed.replacingOccurrences(of: stamp(900), with: stamp(5900))
+        let third = status(5500, 8, 0) + newMode + status(6000, 6, 7) + point(6500, 18) +
+            pause(6800) + status(7100, 7, 8) + finished(7400)
+        let thirdMatches = match(6100, 0) + match(6600, 1)
+        try append(third, wine)
+        try append(thirdMatches, plugin)
+        guard let finishedAll = stats(8000) else { throw Failure(description: "missing latest combined pause") }
+        try check(finishedAll == stats(8000, force: true) && finishedAll.combined &&
+                  !finishedAll.complete && window(finishedAll, now: 8000) == nil, "cold vs incremental mismatch")
+        var replay = ScanRounds()
+        replay.observe(launch: launch, laser: nil, match: finishedAll)
+        replay.observe(launch: launch, laser: nil, match: finishedAll)
+        try check(replay.rows.map(\.mode) == [.infrared, .infrared, .blueCross] &&
+                  replay.rows.map(\.peak) == [42, 110, 18] && replay.rows.map(\.longestGapMS) == [500, 250, 500] &&
+                  replay.rows.map(\.peakFailures) == [1, 1, 0], "wrong mode, duplicate or cross-round counts")
+        try check(!replay.csv.contains("2032") && !replay.csv.contains("15:40"), "historical timestamps exported")
+        try check(monitor.recent(base: root, since: nil, now: time(8000))?.priorRounds.isEmpty == true,
+                  "offline inspection backfilled a live launch")
+        try write(line(4850, "laser3d num(src) = 5, frame id = 3"), laser)
+        try check(stats(8000)?.priorRounds.isEmpty == true, "history crossed another laser run")
+        try fm.removeItem(at: laser)
+        print("PASS recovered short pauses, display-only skipped index, new mode and cold replay")
+
+        let failure = line(5500, "Wait scan pause timeout")
+        try write(allRows + continued, plugin)
+        try write(paused + resume + secondStop + failure, wine)
+        let corrected = stats(5900)
+        try check(corrected?.hasPauseRecord == false && corrected?.pauseFailed == true &&
+                  corrected?.state == .pausing, "late timeout retained a positive pause")
+        recovered.observe(launch: launch, laser: nil, match: corrected)
+        try check(recovered.rows.map(\.failures) == [2], "failed pause left a stale comparison")
+        try write(allRows + continued + thirdMatches, plugin)
+        for badStop in [secondStop + failure, secondStop + finished(5500, error: 1),
+                        point(4600, 110) + pause(5100) + status(5200, 7, 8) + finished(5199),
+                        pause(5100) + status(5200, 7, 8), status(5200, 7, 8) + finished(5400)] {
+            try write(paused + resume + badStop + third, wine)
+            try check(stats(8000)?.priorRounds.map(\.start) == [done.start],
+                      "failed, reversed or unconfirmed pause reappeared in history")
+        }
+        try write(paused + resume + secondStop + third, wine)
+        try write(allRows + continued + match(4900, 7, image: 1) + thirdMatches, plugin)
+        try check(stats(8000)?.priorRounds.map(\.start) == [done.start],
+                  "ambiguous matching interval became confirmed history")
+        print("PASS invalid pause records, late failure correction and ambiguous history exclusion")
     }
 }

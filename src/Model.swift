@@ -25,6 +25,7 @@ final class ScanModel: ObservableObject {
     @Published private(set) var flowStatus: String?
     @Published private(set) var connection: ConnectionSnapshot?
     @Published private(set) var onlineAtPause = false
+    @Published private(set) var screenSync: ScreenSync?
     private var recovery = WirelessRecovery()
     private let traffic = WirelessTraffic()
     private var journalGeneration = 0
@@ -112,6 +113,7 @@ final class ScanModel: ObservableObject {
         wifiStatus = wifiObserver.update(enabled: false)
         recovery = WirelessRecovery()
         onlineAtPause = false
+        screenSync = nil
         let sampler = traffic
         polling.async { sampler.reset() }
     }
@@ -181,6 +183,9 @@ final class ScanModel: ObservableObject {
                 infraredStart: ir?.hasConfirmedLiveMatches == true ? ir?.start : nil, infraredMatch: ir?.end)
             let stats = blue.stats
             let currentIR = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
+            let sync = observeWireless && (link == .online || link == .unknown)
+                ? ScreenSync.read(base: Runtime.base, since: observation.since,
+                                  infrared: currentIR, now: Date()) : nil
             let speckle = currentIR == nil ? SpeckleStatus.recent(base: Runtime.base) : nil
             let live = LiveMetrics.sample()
             let previous = Runtime.support.appendingPathComponent("BambuScan Backups")
@@ -270,8 +275,11 @@ final class ScanModel: ObservableObject {
                     snapshot.wirelessPhase = self.recovery.observe(snapshot, session: observation.since,
                                                                    scanning: scanning, stalled: stalled)
                     if self.journalGeneration == generation { snapshot.traffic = receive }
+                    let advisory = scanning && !stalled && !self.waitingForHandshake ? sync : nil
+                    if self.screenSync != advisory { self.screenSync = advisory }
+                    snapshot.repeatedStart = advisory != nil
                 }
-                self.connection = needEvidence || snapshot.wirelessPhase != nil ? snapshot : nil
+                self.connection = needEvidence || snapshot.wirelessPhase != nil || snapshot.repeatedStart ? snapshot : nil
                 if recording && self.journal.recording && self.journalGeneration == generation {
                     self.journal.observe(snapshot)
                 }
@@ -495,7 +503,7 @@ final class ScanModel: ObservableObject {
         armedProfile = profile
     }
 
-    func launch(_ manual: Profile?, reconnectID: UInt64? = nil) {
+    func launch(_ manual: Profile?, reconnectID: UInt64? = nil, wireless: Bool = false) {
         guard let mac, !busy, !Runtime.isRunning else {refresh();return}
         guard let profile = resolve(manual) else { return }
         reconnect.cancel()
@@ -515,7 +523,7 @@ final class ScanModel: ObservableObject {
                         self.finish(HelperFailure("备份进行中或 USB 连接已变化，已取消重连。"))
                         return
                     }
-                    Launcher.open(mac,environment:env) { error in self.finish(error) }
+                    Launcher.open(mac,environment:env,wireless:wireless) { error in self.finish(error) }
                 }
             } catch {DispatchQueue.main.async {self.finish(error)}}
         }

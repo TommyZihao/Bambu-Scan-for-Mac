@@ -22,6 +22,24 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
 
+    def test_wireless_host(self):
+        self.assertEqual(release.host_files(self.work, {}), set())
+        with self.assertRaisesRegex(ValueError, "Missing wireless host"):
+            release.host_files(self.work, {"S1WirelessHostRequired": True})
+        for digest in ("", "0" * 39, "Z" * 40, 1):
+            with self.assertRaises(ValueError):
+                release.host_files(self.work, dict(self.info, S1WirelessLabHash=digest))
+        content = self.work / release.HOST / "Contents"
+        content.mkdir(parents=True)
+        original = plistlib.loads((release.ROOT / "bridge/wireless/host/Info.plist").read_bytes())
+        stamp = dict(self.info, S1WirelessLabHash="1" * 40)
+        for key in release.COMPONENTS.values():
+            stamp[key] = original[key]
+        for field in ("CFBundleURLTypes", "S1USBDigest", "CFBundleIdentifier"):
+            (content / "Info.plist").write_bytes(plistlib.dumps(dict(original, **{field: "wrong"})))
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                release.host_files(self.work, stamp)
+
     def test_names(self):
         self.assertEqual(release.names(self.info),
                          ("S1 扫描助手 1.4 预览.app", "S1-Scan-for-Mac-1.4.0-preview9-arm64.dmg"))

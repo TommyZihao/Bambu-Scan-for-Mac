@@ -10,6 +10,10 @@
 
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
 
+## 1.5 无线预览的本地验证
+
+本分支用助手内的轻量启动器测试热点连接。1.4.0 下载包仍采用原有的启动方式。预览版不接管登录链接，先在原版完成登录。保存并退出后，在助手「连接」页点「启动无线版」。有线仍从「总览」启动。请查看[实机记录和对照步骤](docs/HOTSPOT.md)与[无线组件的构建说明](bridge/wireless/README.md)。
+
 ## 从旧版升级
 
 先在 Bambu Scan 完成并保存项目，等备份结束，正常退出 Bambu Scan 和助手。
@@ -116,13 +120,15 @@
 构建需 Apple 芯片 Mac、命令行开发工具、macOS 26 SDK、Python 3.9+ 和 Rosetta 2。编译 Wine 模块还需 Homebrew 的 LLVM、LLD、GNU Make、Bison，详见[构建与环境变量](bridge/memory/README.md)。可直接使用发布版磁盘映像中 `Wine-Source` 目录的归档，或按下列命令从 WineHQ 获取。编译前脚本会检查固定的 SHA-256。
 
 ```sh
+# 1.5 开发分支需额外准备上游 v0.1.2 源码，构建时逐项核对摘要
+export S1_MACPORT_SOURCE="/path/to/bambu-scan-macport-0.1.2"
 mkdir -p build
 curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-11.0.tar.xz
 ./test.sh
 ./package.sh
 ```
 
-只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.4.0-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
+只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.0-preview11-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"

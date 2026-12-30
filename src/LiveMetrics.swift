@@ -59,7 +59,7 @@ struct LiveMetrics: Sendable, Equatable {
             let bundle = "/Applications/Bambu Scan (macport).app/Contents"
             let launcherPath = "/MacOS/BambuScanLauncher"
             var launchers = [bundle + launcherPath, home + bundle + launcherPath]
-            #if S1_WIRELESS_LAB
+            #if S1_WIRELESS_HOST
             launchers.append(WirelessLab.host.appendingPathComponent("Contents").path + launcherPath)
             #endif
             let helper = home + "/Library/Application Support/S1ScanHelper/macport-0.1.2-"

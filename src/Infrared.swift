@@ -5,6 +5,19 @@ enum InfraredState: String, Sendable {
     case scanning, pausing, paused, ended
 }
 
+/// Display-only. Historical pauses cannot supply an InfraredStats, a backup
+/// trigger, a project selection window, or a live scanner state.
+struct MatchingRound: Equatable, Sendable {
+    let start: String
+    let combined: Bool
+    let seconds: Double
+    let rate: Double?
+    let failures, peak: Int
+    let interrupted: Bool
+    let silent: Double?
+    let longGaps, longestGapMS, peakFailures: Int
+}
+
 /// Counts are observations in the matching log, never saved frames or an
 /// inference from an algorithm index. Missing counters use -1.
 struct InfraredStats: Equatable, Sendable {
@@ -33,6 +46,8 @@ struct InfraredStats: Equatable, Sendable {
     let state: InfraredState
     let warning: String?
     let complete: Bool
+    let priorRounds: [MatchingRound]
+    let pauseFailed: Bool
     fileprivate let began: Date
     fileprivate let confirmed: Date?
     fileprivate let session: String
@@ -99,7 +114,7 @@ final class InfraredMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private let clock = IRClock()
     private var wine = IRStream(IRScan())
-    private var matches = IRStream(IRMatches())
+    private var matches = IRStream(IRMatchLog())
     private var laser = IRStream(IRLaser())
 
     func recent(base: URL, since launch: Date?, now: Date? = nil, force: Bool = false) -> InfraredStats? {
@@ -127,10 +142,17 @@ final class InfraredMonitor: @unchecked Sendable {
             value, line in
             guard line.has("laser3d num(src) = ") else { return }
             guard let time = self.clock.time(line) else { value.invalid = true; return }
-            if time >= start { value.found = true }
+            value.latest = max(time, value.latest)
         }
-        guard !laser.value.found else { return nil }
-        let read = matches.read(matcher, cap: 16 << 20, key: start, force: refresh, initial: IRMatches()) {
+        guard laser.value.latest < start else { return nil }
+        // Reconstruct skipped pauses only from this launch and plugin folder,
+        // and never across concurrent or more recent ordinary laser input.
+        let prior = launch == nil ? [] : scan.prior.filter {
+            $0.start >= max(floor, session) && $0.start > laser.value.latest && $0.confirmed < start
+        }
+        let read = matches.read(matcher, cap: 16 << 20, key: start,
+                                force: refresh || matches.value.spans != prior,
+                                initial: IRMatchLog(spans: prior)) {
             value, line in
             value.consume(line, clock: self.clock, start: start)
         }
@@ -140,10 +162,12 @@ final class InfraredMonitor: @unchecked Sendable {
         // Explicit cutoffs for backup checks and replays remain strict.
         let nowMS = IRClock.milliseconds(now ?? Date())
         guard start <= nowMS else { return nil }
-        let m = matches.value
+        let m = matches.value.current
         let noLaser = !laser.value.invalid && ((laserRead && laser.complete) || laser.absent)
-        let reliable = read && wine.complete && matches.complete &&
+        let covered = read && wine.complete && matches.complete
+        let timed = covered &&
             m.orderedResults(through: min(nowMS, scan.exit ?? nowMS))
+        let reliable = timed && !m.skippedIndex
         // A mode setting alone does not identify a speckle scan. A previous
         // session, an empty plugin or concurrent laser input cannot qualify.
         if scan.combined && !(reliable && noLaser) { return nil }
@@ -151,20 +175,16 @@ final class InfraredMonitor: @unchecked Sendable {
         let state: InfraredState = live ? scan.state : .ended
         let first = m.firstSuccess
         let end = m.last ?? start
-        let pause = scan.confirmed
+        let pause = scan.pauseRecord.flatMap { $0.confirmed <= nowMS ? $0.confirmed : nil }
         let durationEnd = scan.request ?? scan.exit ?? (live ? nowMS : end)
         let duration = Double(max(0, durationEnd - start)) / 1000
-        var rate: Double?
-        if let first, let last = m.lastSuccess, last > first, m.successes > 1 {
-            rate = Double(m.successes - 1) * 1000 / Double(last - first)
-        }
         let recent = state == .scanning ? m.recentRate(now: nowMS) : nil
         let interrupted = scan.interrupted && (pause ?? Int.max) <= nowMS
         let pending = state == .pausing ? (scan.request ?? scan.exit) : nil
         let waitSeconds = pending.flatMap { $0 >= start && $0 <= nowMS ? (nowMS - $0) / 1000 : nil }
         let silenceEnd = interrupted ? scan.silenceEnd : (state == .scanning ? nowMS : pending)
         let silence: Double?
-        if reliable, let last = m.last, let silenceEnd, silenceEnd >= last {
+        if timed, let last = m.last, let silenceEnd, silenceEnd >= last {
             silence = Double(silenceEnd - last) / 1000
         } else { silence = nil }
         let warning: String?
@@ -177,7 +197,7 @@ final class InfraredMonitor: @unchecked Sendable {
             warning = gap + "已等 \(waitSeconds) 秒，仍未收到暂停完成确认。请保持连接，不要重复点暂停。"
         } else if state == .scanning, let silence, silence >= 5 {
             warning = String(format:"已 %.1f 秒没有新的匹配结果。请检查预览和设备连接，日志也可能延迟。", silence)
-        } else if state == .scanning && reliable && m.streak >= 2 &&
+        } else if state == .scanning && timed && m.streak >= 2 &&
                     nowMS - (m.lastSuccess ?? start) >= 5_000 {
             warning = "仍有匹配结果，但连续匹配失败。请放慢移动，回到已扫位置等待识别。"
         } else if state == .scanning && nowMS - start >= 8_000 && first == nil {
@@ -191,7 +211,7 @@ final class InfraredMonitor: @unchecked Sendable {
         }
         // Session creation is logged to whole seconds. The exact start and all
         // match events, however, must belong to this launch and this interval.
-        let evidence = state == .paused && scan.validPause(now: nowMS) &&
+        let evidence = state == .paused && pause != nil && scan.validPause(now: nowMS) &&
             m.validInterval(start: start, exit: scan.exit) && read &&
             wine.complete && matches.complete && noLaser &&
             wine.unchanged && matches.unchanged && laser.unchanged &&
@@ -200,14 +220,16 @@ final class InfraredMonitor: @unchecked Sendable {
                              timestamp: m.lastSuccess.map(clock.text), index: m.index,
                              successes: read ? m.successes : -1, failures: read ? m.failures : -1,
                              pointPeak: scan.peak,
-                             longGaps: reliable && m.longestGapMS >= 0 ? m.longGaps : -1,
-                             longestGapMS: reliable ? m.longestGapMS : -1,
-                             peakFailures: reliable ? m.peakFailures : -1,
+                             longGaps: timed && m.longestGapMS >= 0 ? m.longGaps : -1,
+                             longestGapMS: timed ? m.longestGapMS : -1,
+                             peakFailures: timed ? m.peakFailures : -1,
                              hasConfirmedLiveMatches: live && scan.confirmedActive && reliable && noLaser,
                              interrupted: interrupted, combined: scan.combined, silentSeconds: silence,
                              pendingPauseSeconds: waitSeconds,
-                             seconds: duration, rate: rate, recentRate: recent,
+                             seconds: duration, rate: m.rate, recentRate: recent,
                              state: state, warning: warning, complete: evidence,
+                             priorRounds: covered && noLaser ? matches.value.rounds(clock: clock) : [],
+                             pauseFailed: scan.pauseError,
                              began: IRClock.date(start), confirmed: pause.map(IRClock.date),
                              session: dir.lastPathComponent)
     }
@@ -215,11 +237,20 @@ final class InfraredMonitor: @unchecked Sendable {
 
 private struct IRLaser {
     var invalid = false
-    var found = false
+    var latest = 0
+}
+
+private struct IRPause: Equatable {
+    let start, request, exit, confirmed: Int
+    let peak: Int
+    let combined, interrupted: Bool
+    let silenceEnd: Int?
 }
 
 private struct IRScan {
     var begin, request, exit, confirmed: Int?
+    private(set) var pauseRecord: IRPause?
+    private(set) var prior: [IRPause] = []
     var peak = -1
     var pauseError = false
     private enum Mode { case infrared, combined, other }
@@ -241,8 +272,9 @@ private struct IRScan {
     var confirmedActive: Bool { (infrared || combined) && confirmedMode && !invalid && state == .scanning }
     var state: InfraredState {
         if ended { return .ended }
+        if pauseError { return .pausing }
         if confirmed != nil { return .paused }
-        if request != nil || exit != nil || pauseError { return .pausing }
+        if request != nil || exit != nil { return .pausing }
         return .scanning
     }
 
@@ -292,7 +324,13 @@ private struct IRScan {
             }
             if before != 7 && after == 7 {
                 let oldMode = mode, oldTime = modeAt, reversed = t <= lastState
+                var history = prior
+                if let pauseRecord, !pauseError, pauseRecord.confirmed < t {
+                    history.append(pauseRecord)
+                    if history.count > 11 { history.removeFirst() }
+                }
                 self = IRScan()
+                if !reversed { prior = history }
                 mode = oldMode
                 modeAt = oldTime
                 activeMode = oldMode
@@ -315,16 +353,27 @@ private struct IRScan {
         } else if finished {
             // The same SDK callback also reports a successful *start* (7).
             if line.number("scan_status=") == 7 && request == nil && exit == nil { return }
-            if line.offlinePause, let exit, exit >= (request ?? begin), t >= exit, confirmed == nil {
-                confirmed = t
+            guard !pauseError, let exit, exit >= (request ?? begin), t >= exit, confirmed == nil else {
+                pauseError = true
+                pauseRecord = nil
+                invalid = true
+                return
+            }
+            if line.confirmedPause(offline: true) {
                 interrupted = true
                 invalid = true
-            } else if let end = line.after("Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false"),
-               end == line.bytes.count || (end + 1 == line.bytes.count && line.bytes[end] == 13),
-               exit != nil && confirmed == nil {
-                confirmed = t
-            } else { pauseError = true; invalid = true }
-        } else if timeout { pauseError = true; invalid = true }
+            } else if !line.confirmedPause(offline: false) {
+                pauseError = true
+                invalid = true
+                return
+            }
+            confirmed = t
+            if confirmedMode && (infrared || combined) && (interrupted || (!invalid && request != nil)) {
+                pauseRecord = IRPause(start: begin, request: request ?? exit, exit: exit, confirmed: t,
+                                      peak: peak, combined: combined, interrupted: interrupted,
+                                      silenceEnd: interrupted ? silenceEnd : nil)
+            }
+        } else if timeout { pauseError = true; pauseRecord = nil; invalid = true }
         else if lost {
             // A malformed toolbar event still vetoes backup, but cannot
             // establish the endpoint of a measured silence.
@@ -341,6 +390,50 @@ private struct IRScan {
     }
 }
 
+/// The same forward pass over the matching stream can recover a pause shorter
+/// than a polling interval. A subsequent append never replays the whole file.
+private struct IRMatchLog {
+    var current = IRMatches()
+    let spans: [IRPause]
+    private var earlier: [IRMatches]
+    private var unordered = false
+
+    init(spans: [IRPause] = []) {
+        self.spans = spans
+        earlier = Array(repeating: IRMatches(), count: spans.count)
+    }
+
+    mutating func consume(_ line: IRLine, clock: IRClock, start: Int) {
+        guard line.has("match result=") else { return }
+        guard let t = clock.time(line) else {
+            current.invalid = true
+            unordered = true
+            return
+        }
+        if t < start, let i = spans.lastIndex(where: { $0.start <= t }), t <= spans[i].exit {
+            if current.last != nil { unordered = true }
+            if earlier[i].last == nil { earlier[i].previous = current.previous }
+            earlier[i].consume(line, time: t, start: spans[i].start)
+        }
+        current.consume(line, time: t, start: start)
+    }
+
+    func rounds(clock: IRClock) -> [MatchingRound] {
+        guard !unordered else { return [] }
+        return spans.indices.compactMap { i in
+            let span = spans[i], m = earlier[i]
+            guard m.orderedResults(through: span.exit), let last = m.last else { return nil }
+            let silent = span.silenceEnd.flatMap { $0 >= last ? Double($0 - last) / 1000 : nil }
+            return MatchingRound(start: clock.text(span.start), combined: span.combined,
+                                 seconds: Double(span.request - span.start) / 1000,
+                                 rate: m.rate, failures: m.failures, peak: span.peak,
+                                 interrupted: span.interrupted, silent: silent,
+                                 longGaps: m.longestGapMS >= 0 ? m.longGaps : -1,
+                                 longestGapMS: m.longestGapMS, peakFailures: m.peakFailures)
+        }
+    }
+}
+
 private struct IRMatches {
     var firstSuccess, lastSuccess, last: Int?
     var index = -1, successes = 0, failures = 0
@@ -349,13 +442,18 @@ private struct IRMatches {
     private(set) var streak = 0
     private var ambiguous = false
     private var stalled = false
-    private var invalid = false
+    var invalid = false
+    private(set) var skippedIndex = false
+    private var unconfirmedJump = false
     private var recent: [Int] = []
-    private var previous: Int?
+    var previous: Int?
 
-    mutating func consume(_ line: IRLine, clock: IRClock, start: Int) {
-        guard line.has("match result=") else { return }
-        guard let t = clock.time(line) else { invalid = true; return }
+    var rate: Double? {
+        guard let firstSuccess, let lastSuccess, lastSuccess > firstSuccess, successes > 1 else { return nil }
+        return Double(successes - 1) * 1000 / Double(lastSuccess - firstSuccess)
+    }
+
+    mutating func consume(_ line: IRLine, time t: Int, start: Int) {
         let recovery = line.has("save frame data with find back thread, match result=true,")
         let good = recovery || line.has("save frame data with main thread, match result=true,")
         let bad = line.has("Don't save frame data , match result=false,")
@@ -388,7 +486,17 @@ private struct IRMatches {
         if bad { failures += 1; return }
         // A resume may preserve the previous run's sequence or restart at zero.
         let expected = successes == 0 ? (previous ?? -1) + 1 : index + 1
-        if n != expected && !(successes == 0 && n == 0) { invalid = true }
+        // A forward skip inside an otherwise ordered run can still have
+        // measurable result-message gaps. Wait for the next sequential success
+        // before reporting cadence. The backup veto is permanent for this run.
+        if n == expected || (successes == 0 && n == 0) {
+            unconfirmedJump = false
+        } else if successes > 0 && n > expected {
+            skippedIndex = true
+            unconfirmedJump = true
+        } else {
+            invalid = true
+        }
         // A real stall rules out an automatic backup but remains measurable.
         if t - (lastSuccess ?? t) > 8_000 { stalled = true }
         successes += 1
@@ -400,12 +508,13 @@ private struct IRMatches {
     }
 
     func orderedResults(through limit: Int) -> Bool {
-        guard !invalid, !ambiguous, let last, mainTime != nil else { return false }
+        guard !invalid, !ambiguous, !unconfirmedJump, let last, mainTime != nil else { return false }
         return last <= limit
     }
 
     func validInterval(start: Int, exit: Int?) -> Bool {
-        guard !invalid, !stalled, let exit, let firstSuccess, let lastSuccess, let last else { return false }
+        guard !invalid, !stalled, !ambiguous, !skippedIndex, let exit,
+              let firstSuccess, let lastSuccess, let last else { return false }
         return firstSuccess - start <= 8_000 && last <= exit && exit - lastSuccess <= 8_000
     }
 
@@ -510,13 +619,16 @@ private struct IRLine {
         return i > start && bytes[i...].starts(with: "] Device offline.".utf8)
     }
 
-    var offlinePause: Bool {
-        let message: StaticString = "Async scan pause finished: error_code=0, scan_status=8, online=false"
+    func confirmedPause(offline: Bool) -> Bool {
+        let message: StaticString = offline
+            ? "Async scan pause finished: error_code=0, scan_status=8, online=false"
+            : "Async scan pause finished: error_code=0, scan_status=8, online=true, home_blocked=false"
         guard let start = after(message), start >= message.utf8CodeUnitCount + 2,
               bytes[start - message.utf8CodeUnitCount - 2] == 93,
               bytes[start - message.utf8CodeUnitCount - 1] == 32,
               !has(".cpp:") || has("[SubWinTools.cpp:SlotPauseScanTaskFinished:") else { return false }
         let end = bytes.last == 13 ? bytes.count - 1 : bytes.count
+        if !offline { return start == end }
         let tail = bytes[start..<end]
         return tail.isEmpty || tail.elementsEqual(", home_blocked=false".utf8) ||
             tail.elementsEqual(", home_blocked=true".utf8)

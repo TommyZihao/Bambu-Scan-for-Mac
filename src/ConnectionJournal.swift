@@ -53,6 +53,8 @@ struct ConnectionSnapshot: Equatable {
     let evidence: LinkEvidence
     var traffic: WirelessTraffic.State?
     var wirelessPhase: WirelessRecovery.Phase?
+    // Qualitative only. Never export a request ID or device payload.
+    var repeatedStart = false
 
     init(device: String, link: LinkState, evidence: LinkEvidence, hints: Diagnostics.Hints) {
         usb = device.hasPrefix("S1") ? .attached : device == "未检测到有线 S1" ? .missing : .unknown
@@ -106,7 +108,8 @@ struct ConnectionSnapshot: Equatable {
     }
     var summary: String {
         let linkFields = [usb.rawValue, link.rawValue, search, handshake, "失败记录 \(evidence.failedAttempts)", checks]
-        let detail = [wirelessPhase?.rawValue, traffic?.rawValue].compactMap { $0 }
+        let detail = [wirelessPhase?.rawValue, traffic?.rawValue,
+                      repeatedStart ? "采集中收到重复启动请求，随后仍有匹配" : nil].compactMap { $0 }
         return (linkFields + detail).joined(separator: " / ")
     }
 }

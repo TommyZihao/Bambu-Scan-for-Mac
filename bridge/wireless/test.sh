@@ -15,6 +15,11 @@ start = s.index('static NSArray<CWInterface *> *bs_get_interfaces(void) {')
 s = s[:s.index('{', start)+1] + '\n    return @[fakeInterface];\n' + s[s.index('\n}',start):]
 if 'CWWiFiClient' in s:
     raise SystemExit("The test cannot use the real Wi-Fi client")
+start = s.index('static BOOL bs_is_location_authorized(void) {')
+s = s[:s.index('{', start)+1] + '\n    return NO;\n' + s[s.index('\n}',start):]
+s = s.replace('(void)[CLLocationManager class];', '(void)0;')
+if 'CLLocationManager' in s:
+    raise SystemExit("The test cannot use the real location client")
 (folder / 'fixture-runtime.m').write_text(s)
 PY
 clang -fobjc-arc -Wall -Wextra -Werror -O2 -I"$dir" -I"$work/src/include" fixture.m \

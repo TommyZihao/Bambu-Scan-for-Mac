@@ -1,7 +1,8 @@
 import AppKit
 
 enum Launcher {
-    @MainActor static func open(_ url: URL, environment: [String:String], done: @escaping (Error?) -> Void) {
+    @MainActor static func open(_ url: URL, environment: [String:String], wireless: Bool = false,
+                                done: @escaping (Error?) -> Void) {
         guard !Runtime.isRunning else {
             done(HelperFailure("Bambu Scan 已运行。请先保存项目并退出，再切换配置。"))
             return
@@ -12,19 +13,24 @@ enum Launcher {
             done(HelperFailure("尚未确认旧的扫描进程已退出，请稍后刷新再启动。"))
             return
         }
-        #if S1_WIRELESS_LAB
-        // checkLaunch has already verified the upstream app and runtime.
-        // The lab build separately pins its sibling launcher at build time.
-        guard let url = WirelessLab.verifiedHost() else {
-            done(HelperFailure("无线测试副本未通过校验，未启动。"))
+        let selected: URL
+        if wireless {
+            #if S1_WIRELESS_HOST
+            guard let host = WirelessLab.verifiedHost() else {
+                done(HelperFailure("无线启动器未通过校验，未启动。"))
+                return
+            }
+            selected = host
+            #else
+            done(HelperFailure("此构建未包含无线启动器。"))
             return
-        }
-        #endif
+            #endif
+        } else { selected = url }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false
         config.environment = environment
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+        NSWorkspace.shared.openApplication(at: selected, configuration: config) { app, error in
             DispatchQueue.main.async {
                 done(error ?? (app == nil ? HelperFailure("未能启动 Bambu Scan。") : nil))
             }
@@ -34,7 +40,7 @@ enum Launcher {
     /// Maintenance commands deliberately never download or install applications.
     @MainActor static func commandLine() {
         let args = CommandLine.arguments
-        guard args.count == 2, ["--check","--connection","--infrared","--ir-cadence","--matching","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original"].contains(args[1]) else {return}
+        guard args.count == 2, ["--check","--connection","--infrared","--ir-cadence","--matching","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original","--launch-wireless"].contains(args[1]) else {return}
         do {
             if args[1] == "--connection" {
                 let launch = Runtime.startTime(of: Runtime.activeApp)
@@ -84,7 +90,7 @@ enum Launcher {
             print("Rosetta=\(Runtime.rosetta) macport=\(mac != nil) exe=\(Runtime.hasEXE) running=\(Runtime.isRunning) bridge=\(Runtime.verifiedBridge(in:Runtime.root))")
             guard let mac else {throw HelperFailure("缺少匹配的兼容层。")}
             if args[1] == "--check" {
-                #if S1_WIRELESS_LAB
+                #if S1_WIRELESS_HOST
                 guard WirelessLab.verifiedHost() != nil else { throw HelperFailure("无线测试副本未通过校验。") }
                 print("无线测试启动器校验通过。")
                 #endif
@@ -95,7 +101,7 @@ enum Launcher {
             let profile: Profile = args[1] == "--launch-original" ? .original : args[1] == "--launch-safe" ? .safe : .tuned
             let env = try Runtime.checkLaunch(profile,mac:mac)
             if args[1] == "--prepare" { print("独立运行目录校验通过。");exit(0) }
-            open(mac, environment:env) { error in
+            open(mac, environment:env, wireless: args[1] == "--launch-wireless") { error in
                 if let error {print(error.localizedDescription);exit(1)}
                 print("已请求启动 · \(profile.label)")
                 exit(0)

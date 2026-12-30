@@ -41,6 +41,7 @@ struct Dashboard: View {
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
         if let phase = model.connection?.wirelessPhase { return phase.rawValue }
+        if model.screenSync != nil { return "电脑正在采集 · 请核对机身画面" }
         if model.link == .unknown, model.onlineAtPause { return "暂停时在线 · 当前状态待确认" }
         if model.link == .online, let status = model.flowStatus { return "已握手 · " + status }
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true { return "无线握手已确认" }
@@ -57,6 +58,9 @@ struct Dashboard: View {
                 return "扫描结果暂停更新。请核对预览和点云，若持续不动，点一次暂停并等待确认。保存前请保持热点连接。"
             }
         }
+        if model.screenSync != nil {
+            return "在电脑上暂停后，等按钮变为「继续扫描」，再决定续扫或保存。"
+        }
         if model.link == .unknown, model.onlineAtPause {
             return "最近一次暂停成功时设备在线。当前连接状态还待确认，请在 Bambu Scan 核对并保存项目。"
         }
@@ -67,7 +71,7 @@ struct Dashboard: View {
             return "本次设备检查有异常，请先在 Bambu Scan 核对设备提示。"
         }
         if model.link == .online, model.connection?.evidence.wirelessHandshake == true {
-            return "S1 已无线连接（实验性）。扫描前请收起 Wi-Fi 菜单，并离开系统设置的 Wi-Fi 页面。保存后再切回原网络。"
+            return "无线已连接。收起 Wi-Fi 菜单，等新项目预览稳定后在 Mac 上点一次开始。保存完成后再切网。"
         }
         if model.running, model.link != .online, model.wiredID == nil,
            model.showingInfrared ? model.infrared?.interrupted == true : model.stats?.interrupted == true {
@@ -106,7 +110,7 @@ struct Dashboard: View {
                 Spacer()
                 VStack(alignment:.trailing, spacing:4) {
                     Label(model.running ? linkLabel : "Bambu Scan 未启动",systemImage:"waveform.path.ecg")
-                        .foregroundStyle(model.running && model.flowStatus != nil ? .orange : (model.link == .online && model.running ? mint : .white.opacity(0.85)))
+                        .foregroundStyle(model.running && (model.flowStatus != nil || model.screenSync != nil) ? .orange : (model.link == .online && model.running ? mint : .white.opacity(0.85)))
                     Text(model.device).font(.callout).foregroundStyle(.secondary)
                 }
                 Button {
@@ -119,7 +123,11 @@ struct Dashboard: View {
             Picker("功能",selection:$page) {
                 ForEach(["总览", "连接", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
-            if model.running, let warning = model.flowWarning {
+            if model.running, let sync = model.screenSync {
+                Label(sync.message, systemImage:"exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            } else if model.running, let warning = model.flowWarning {
                 Label(warning, systemImage:"exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
                     .frame(maxWidth:.infinity,alignment:.leading)
@@ -313,6 +321,20 @@ struct Dashboard: View {
     }
 
     @ViewBuilder private var connectionPage: some View {
+        #if S1_WIRELESS_HOST
+        Panel {
+            HStack {
+                Label("S1 热点直连 · 实验性", systemImage:"wifi").font(.headline)
+                Spacer()
+                Button("启动无线版") { model.launch(.tuned, wireless:true) }
+                    .disabled(model.running || model.busy || model.backingUp || model.reconnect.isArmed ||
+                              model.wiredID != nil || !model.installed || model.mac == nil)
+                    .buttonStyle(.borderedProminent)
+            }
+            Text("先在原版完成登录并退出，拔下 USB。无线版使用均衡优化，仅本次生效。请为 S1 Wireless Lab 核对定位和本地网络权限，再从 Mac 加入 S1 热点。期间可能无法上网。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+        #endif
         Panel {
             HStack {
                 Label("设备连接", systemImage:model.connection?.evidence.wirelessHandshake == true ? "wifi" : "cable.connector").font(.headline)
@@ -461,10 +483,10 @@ struct Dashboard: View {
                 Spacer()
                 Button("导出对比…") { model.save(model.rounds.csv, name:"S1-rounds.csv") }
             }
-            Grid(alignment:.leading, horizontalSpacing:18, verticalSpacing:7) {
+            Grid(alignment:.leading, horizontalSpacing:12, verticalSpacing:7) {
                 GridRow {
                     Text("轮次"); Text("统计项"); Text("时长"); Text("速率")
-                    Text("失败消息"); Text("点云峰值"); Text("暂停")
+                    Text("失败消息"); Text("点云峰值"); Text("最长间隔"); Text("暂停")
                 }.foregroundStyle(.secondary)
                 ForEach(Array(rows.indices.suffix(5).reversed()), id:\.self) { i in
                     let r = rows[i]
@@ -473,11 +495,13 @@ struct Dashboard: View {
                         Text(r.seconds < 0 ? "—" : String(format:"%.1f 秒",r.seconds))
                         Text(r.rate.map { String(format:"%.2f ",$0) + r.unit } ?? "—")
                         Text(value(r.failures)); Text(value(r.peak))
+                        Text(r.longestGapMS < 0 ? "—" : String(format:"%.2f 秒", Double(r.longestGapMS) / 1000))
+                            .help("匹配结果间隔超过 200 毫秒的次数为 \(value(r.longGaps))，连续失败峰值为 \(value(r.peakFailures))。")
                         Text(r.interrupted ? "遇到断连" : "已暂停").foregroundStyle(r.interrupted ? .orange : Color.primary)
                     }
                 }
             }.font(.callout).monospacedDigit()
-            Text("显示最近 5 段，本次启动最多保留 12 段。每 3 秒检查一次，短暂停可能漏记。蓝光输入帧率和匹配次数不能直接比较。")
+            Text("显示最近 5 段，最多保留 12 段。最长间隔按主线程匹配消息计算，无法据此判断无线丢包。蓝光输入帧率和匹配次数不能直接比较。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }

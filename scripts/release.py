@@ -65,6 +65,33 @@ def files(root):
     return results
 
 
+HOST = "Contents/Helpers/S1 Wireless Lab.app"
+
+
+def host_files(app, actual):
+    if "S1WirelessLabHash" not in actual:
+        require(not actual.get("S1WirelessHostRequired"), "Missing wireless host pin")
+        return set()
+    pinned = actual["S1WirelessLabHash"]
+    require(isinstance(pinned, str) and re.fullmatch("[0-9a-f]{40}", pinned), "Invalid wireless host pin")
+    host = app / HOST
+    executable = host / "Contents/MacOS/BambuScanLauncher"
+    data = plistlib.loads((host / "Contents/Info.plist").read_bytes())
+    expected = plistlib.loads((ROOT / "bridge/wireless/host/Info.plist").read_bytes())
+    for key in COMPONENTS.values():
+        expected[key] = actual[key]
+    require(data == expected and not data.get("CFBundleURLTypes"), "Unexpected wireless host metadata")
+    require((host / "Contents/Resources/Macport-LICENSE.txt").read_bytes() == (ROOT / "bridge/LICENSE").read_bytes(),
+            "Wrong wireless host license")
+    require(os.access(executable, os.X_OK) and
+            subprocess.check_output(["/usr/bin/lipo", "-archs", executable], text=True).strip() == "arm64",
+            "Invalid wireless executable")
+    rule = f'identifier "{APP_ID}.wlanlab.host" and cdhash H"{pinned}"'
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R=" + rule, host], check=True)
+    return {HOST + "/Contents/" + path for path in
+            ("Info.plist", "_CodeSignature/CodeResources", "MacOS/BambuScanLauncher", "Resources/Macport-LICENSE.txt")}
+
+
 def verify_app(app, info):
     require(app.name == names(info)[0], "The application filename must match CFBundleDisplayName")
     contents = app / "Contents"
@@ -73,8 +100,9 @@ def verify_app(app, info):
     expected = {"Contents/Info.plist", "Contents/_CodeSignature/CodeResources", "Contents/MacOS/S1ScanHelper"}
     required = {*COMPONENTS, NOTES, "S1.icns", "Macport-LICENSE.txt", "Wine-LICENSE.txt", "Wine-LGPL.txt", "LICENSE.txt"}
     expected.update("Contents/Resources/" + name for name in required)
-    require(files(app) == expected, "Unexpected or missing application files")
     actual = plistlib.loads((contents / "Info.plist").read_bytes())
+    expected.update(host_files(app, actual))
+    require(files(app) == expected, "Unexpected or missing application files")
     for key in info:
         if key not in COMPONENTS.values():
             require(info[key] == actual.get(key), "Packaged Info.plist mismatch: " + key)

@@ -69,9 +69,14 @@ swiftc -swift-version 5 -O -warnings-as-errors src/WiFiActivity.swift tests/WiFi
 build/test-wifi-activity
 swiftc -swift-version 5 -O -warnings-as-errors src/WirelessTraffic.swift tests/WirelessTrafficTests.swift -o build/test-wireless-traffic
 build/test-wireless-traffic
-if [[ -n "${S1_MACPORT_SOURCE:-}" ]]; then ./bridge/wireless/test.sh "$S1_MACPORT_SOURCE"; fi
+if [[ -n "${S1_MACPORT_SOURCE:-}" ]]; then
+    ./bridge/wireless/test.sh "$S1_MACPORT_SOURCE"
+    ./bridge/wireless/host/test.sh "$S1_MACPORT_SOURCE"
+fi
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/InfraredTests.swift -o build/test-infrared
 build/test-infrared
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScreenSync}.swift tests/ScreenSyncTests.swift -o build/test-screen
+build/test-screen
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Infrared,ScanRounds}.swift tests/ScanRoundsTests.swift -o build/test-rounds
 build/test-rounds
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor,Infrared,PausedScan,ProjectBackup}.swift tests/PausedScanTests.swift -o build/test-paused

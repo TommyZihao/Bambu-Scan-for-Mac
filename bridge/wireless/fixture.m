@@ -31,6 +31,45 @@ static id fakeInterface;
 }
 @end
 
+@interface ReportStub : Stub
+@property NSUInteger names, channels, addresses, rawReads;
+@end
+
+@implementation ReportStub
+- (NSString *)ssid { self.names++; return super.ssid; }
+- (NSData *)ssidData { self.rawReads++; return super.ssidData; }
+- (id)wlanChannel { self.channels++; return self.channelNumber ? self : nil; }
+- (NSString *)hardwareAddress { self.addresses++; return @"02:00:00:00:00:01"; }
+- (CWPHYMode)activePHYMode { return kCWPHYMode11ac; }
+- (double)transmitRate { return 200; }
+@end
+
+static void interfaceReports(NSString *target) {
+    ReportStub *s = [ReportStub new];
+    s.channelNumber = 36;
+    s.ssid = target;
+    s.ssidData = [target dataUsingEncoding:NSUTF8StringEncoding];
+    s.security = kCWSecurityWPA2Personal;
+    BsWlanInterfaceWire wire;
+    for (int i = 0; i < 100; ++i) {
+        bs_fill_interface_wire((CWInterface *)(id)s, &wire);
+        assert(wire.channel == 36 && wire.state == BS_WLAN_STATE_CONNECTED &&
+               !strcmp(wire.current_ssid, target.UTF8String) && wire.location_authorized);
+    }
+    assert(s.names == 100 && s.channels == 100 && s.addresses == 100 && !s.rawReads);
+    s.ssid = nil;
+    bs_fill_interface_wire((CWInterface *)(id)s, &wire);
+    assert(s.rawReads == 1 && !strcmp(wire.current_ssid, target.UTF8String));
+    s.ssidData = nil;
+    bs_fill_interface_wire((CWInterface *)(id)s, &wire);
+    assert(!wire.location_authorized && !strcmp(wire.current_ssid, "<Hidden/Redacted>"));
+    s.channelNumber = 0;
+    bs_fill_interface_wire((CWInterface *)(id)s, &wire);
+    assert(wire.state == BS_WLAN_STATE_DISCONNECTED && !wire.channel && !wire.current_ssid[0]);
+    assert(!s.scans && !s.joins);
+    puts("PASS 100 interface reports, one sample per field, redaction and disconnect");
+}
+
 static Stub *stub(NSString *name) {
     Stub *s = [Stub new];
     s.ssid = name;
@@ -77,6 +116,7 @@ int main(int argc, char **argv) {
         assert(setenv("BAMBUSCAN_WLAN_PROFILES_DIR", argv[1], 1) == 0);
         unsetenv("BAMBUSCAN_WLAN_DRY_RUN");
         NSString *target = @"BAMBU_TEST000001";
+        interfaceReports(target);
         Stub *iface = stub(target), *ap = stub(target);
         fakeInterface = iface;
         iface.cachedScanResults = [NSSet setWithObject:ap];

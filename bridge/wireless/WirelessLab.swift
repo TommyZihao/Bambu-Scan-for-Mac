@@ -1,8 +1,8 @@
 import Foundation
 
 enum WirelessLab {
-    static let host = Bundle.main.bundleURL.deletingLastPathComponent()
-        .appendingPathComponent("S1 Wireless Lab.app", isDirectory: true)
+    static let host = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/Helpers/S1 Wireless Lab.app", isDirectory: true)
 
     static func verifiedHost() -> URL? {
         guard let digest = Bundle.main.object(forInfoDictionaryKey: "S1WirelessLabHash") as? String,

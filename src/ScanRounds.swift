@@ -12,6 +12,9 @@ struct ScanRounds: Equatable {
         let failures, peak: Int
         let interrupted: Bool
         let silent: Double?
+        var longGaps = -1
+        var longestGapMS = -1
+        var peakFailures = -1
 
         var label: String {
             switch mode {
@@ -40,10 +43,28 @@ struct ScanRounds: Equatable {
         }
         let row: Row
         if let m = match {
+            guard m.start >= floor, m.start >= (rows.last?.start ?? "") else { return }
+            // A resume can happen before the next poll. Only the parser's
+            // confirmed, current-session summaries may fill those gaps.
+            for old in m.priorRounds where old.start < m.start && old.start >= floor {
+                guard !rows.contains(where: { $0.start == old.start }) else { continue }
+                let past = Row(start:old.start, mode:old.combined ? .blueCross : .infrared, seconds:old.seconds,
+                               rate:old.rate, failures:old.failures, peak:old.peak, interrupted:old.interrupted,
+                               silent:old.silent, longGaps:old.longGaps, longestGapMS:old.longestGapMS,
+                               peakFailures:old.peakFailures)
+                rows.insert(past, at:rows.firstIndex { $0.start > old.start } ?? rows.count)
+                if rows.count > 12 { rows.removeFirst() }
+            }
+            // An explicit late error invalidates a previously displayed
+            // acknowledgement, but an incomplete log read cannot erase it.
+            if m.pauseFailed, rows.last?.start == m.start, rows.last?.interrupted != true {
+                rows.removeLast()
+            }
             guard m.hasPauseRecord, m.successes >= 0 else { return }
             row = Row(start:m.start, mode:m.combined ? .blueCross : .infrared, seconds:m.seconds,
                       rate:m.rate, failures:m.failures, peak:m.pointPeak, interrupted:m.interrupted,
-                      silent:m.interrupted ? m.silentSeconds : nil)
+                      silent:m.interrupted ? m.silentSeconds : nil, longGaps:m.longGaps,
+                      longestGapMS:m.longestGapMS, peakFailures:m.peakFailures)
         } else if let s = laser, s.paused {
             row = Row(start:s.start, mode:.laser, seconds:s.seconds, rate:s.fps >= 0 ? s.fps : nil,
                       failures:s.failures, peak:s.pointPeak, interrupted:s.interrupted, silent:nil)

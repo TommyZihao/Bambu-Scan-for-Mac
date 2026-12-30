@@ -54,6 +54,13 @@ enum Test {
         journalWithTraffic.observe(sample, now:4)
         precondition(journalWithTraffic.events.count == 3 && journalWithTraffic.report.contains("整张网卡"))
         precondition(journalWithTraffic.report.contains("停更") && !journalWithTraffic.report.contains("private"))
+        sample.wirelessPhase = nil
+        sample.repeatedStart = true
+        journalWithTraffic.observe(sample, now:5)
+        journalWithTraffic.observe(sample, now:6)
+        journalWithTraffic.observe(air, now:7)
+        precondition(journalWithTraffic.events.count == 5 && journalWithTraffic.report.contains("重复启动"))
+        precondition(!air.summary.contains("重复启动"))
         print("PASS wireless drop, silence, retry guidance, reset and qualitative receive bands")
         wifi.connected = false
         precondition(!checked(.online).evidence.wirelessHandshake)
