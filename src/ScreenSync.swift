@@ -103,7 +103,9 @@ struct ScreenSync: Equatable, Sendable {
               data.count <= 2 << 20, recentRequest(data.suffix(128 << 10), start: start, match: match, now: now)
         else { return nil }
         var prior: Request?
-        var preparation: Date?
+        // Retain the first request for freshness checks even if the S1 sends
+        // more requests while the preview is being replaced by capture.
+        var preparation: (origin: Date, transition: Date)?
         var active = false, repeats = 0
         let status = header + #"\[info\] \[[0-9]{1,10}\] \[WorkScan\.cpp:SetScanStatus:[0-9]{1,6}\] Scan status changed from [0-9] to [0-9]\r?\z"#
         return data.withUnsafeBytes { raw -> Self? in
@@ -137,17 +139,24 @@ struct ScreenSync: Equatable, Sendable {
                           r.time <= now else { return nil }
                     if !active {
                         guard r.time < start else { return nil }
+                        if let setup = preparation, let p = prior {
+                            guard r.time >= setup.transition, r.time >= p.time else { return nil }
+                            if r.message == p.message && r.rpc == p.rpc { continue }
+                            guard r.message > p.message, r.rpc >= p.rpc else { return nil }
+                        }
                         prior = r
-                        preparation = nil
                         continue
                     }
                     guard let p = prior, r.time > start, r.time >= p.time else { return nil }
                     if r.message == p.message && r.rpc == p.rpc { continue }
                     // A new transport envelope alone can be a retry. Require
                     // both counters to advance, and a successful match AFTER it.
-                    guard r.message > p.message, r.rpc > p.rpc, r.time < match,
-                          r.time.timeIntervalSince(start) >= 2 else { return nil }
+                    guard r.message > p.message, r.rpc >= p.rpc, r.time < match else { return nil }
                     prior = r
+                    // Advance the counters so a retry cannot trigger the
+                    // notice, but keep checking later requests in this scan.
+                    if r.time.timeIntervalSince(start) < 2 { continue }
+                    guard r.rpc > p.rpc else { return nil }
                     repeats += 1
                 case "SetScanStatus":
                     guard !active, row.count <= 512 else { return nil }
@@ -155,14 +164,16 @@ struct ScreenSync: Equatable, Sendable {
                     guard line.range(of: status, options: .regularExpression) != nil,
                           let time = date(String(line.dropFirst().prefix(23))), time <= start else { return nil }
                     if has("changed from 6 to 7") && time == start {
-                        guard let preparation, preparation <= start, let p = prior, p.time >= since,
-                              (0...20).contains(start.timeIntervalSince(p.time)) else { return nil }
+                        guard let preparation, preparation.transition <= start,
+                              preparation.origin >= since,
+                              (0...20).contains(start.timeIntervalSince(preparation.origin)) else { return nil }
                         active = true
                     } else if has("changed from 1 to 6") || has("changed from 8 to 6") {
-                        preparation = prior.map { $0.time <= time } == true ? time : nil
+                        if let p = prior, p.time <= time { preparation = (p.time, time) }
+                        else { preparation = nil }
                     } else if has("changed from 6 to 6"), let previous = preparation {
-                        guard time >= previous else { return nil }
-                        preparation = time
+                        guard time >= previous.transition, let p = prior, time >= p.time else { return nil }
+                        preparation = (previous.origin, time)
                     } else if !has("changed from 6 to 6") {
                         preparation = nil
                         prior = nil

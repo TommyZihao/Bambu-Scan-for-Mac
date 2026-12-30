@@ -128,7 +128,7 @@ curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-1
 ./package.sh
 ```
 
-只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.0-preview12-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
+只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.0-preview13-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"
