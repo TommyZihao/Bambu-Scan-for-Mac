@@ -532,6 +532,38 @@ private func check(_ condition: Bool, _ reason: String, line: Int = #line) throw
         func blue(_ ms: Int, _ lines: Int) -> String {
             line(ms, "scan_mode 5, curr_regist_mode 4, light_source_mode 2, laser_line_mode \(lines),")
         }
+        // Two workers can finish adjacent failed images in reverse order.
+        let failedPair = match(1400, 0, image: 127) + match(1442, 0, failure: true, image: 129)
+        let swapped = match(1455, 0, failure: true, image: 128)
+        let afterPair = match(1589, 1, image: 131)
+        try write(mixedStart, wine)
+        try write(failedPair, plugin)
+        try check(stats(1450)?.failures == 1, "missing first worker result")
+        try append(swapped + afterPair, plugin)
+        guard let livePair = stats(1700) else { throw Failure(description: "lost hybrid display after worker inversion") }
+        try check(livePair.successes == 2 && livePair.failures == 2 && livePair.peakFailures == 2 &&
+                  livePair.longestGapMS == 134 && livePair == stats(1700, force: true),
+                  "adjacent failures changed counts or timing")
+        try append(stopping + stop + ack, wine)
+        guard let pairPause = stats() else { throw Failure(description: "lost pause after worker inversion") }
+        try check(pairPause.hasPauseRecord && !pairPause.complete && window(pairPause) == nil,
+                  "display-only inversion authorized a backup")
+        try append(blue(3550, 1) + status(4000, 8, 6) + status(4500, 6, 7), wine)
+        try append(match(4600, 2), plugin)
+        try check(stats(4700)?.priorRounds.first?.failures == 2, "lost earlier hybrid segment")
+        try write(paused, wine)
+        try write(failedPair + swapped + afterPair, plugin)
+        try check(stats()?.complete == false && stats()?.longestGapMS == -1,
+                  "infrared evidence allowed reordered frames")
+        try write(mixedStart, wine)
+        for invalid in [swapped + match(1500, 1, image: 129), swapped + swapped,
+                        match(1455, 0, failure: true, image: 127), match(1455, 1, image: 128),
+                        match(1455, 1, failure: true, image: 128), match(1442, 0, failure: true, image: 128)] {
+            try write(failedPair + invalid, plugin)
+            try check(stats(1700) == nil, "ambiguous worker sequence accepted")
+        }
+        print("PASS adjacent failed worker inversion in hybrid display only, with strict backup veto")
+
         try write(mixedStart + stopping + stop + ack + blue(3550, 1), wine)
         try write(allRows, plugin)
         guard let cross = stats(3600) else { throw Failure(description: "line switch hid the preceding pause") }

@@ -167,7 +167,7 @@ final class InfraredMonitor: @unchecked Sendable {
         let noLaser = !laser.value.invalid && ((laserRead && laser.complete) || laser.absent)
         let covered = read && wine.complete && matches.complete
         let timed = covered &&
-            m.orderedResults(through: min(nowMS, scan.exit ?? nowMS))
+            m.orderedResults(through: min(nowMS, scan.exit ?? nowMS), combined: scan.combined)
         let reliable = timed && !m.skippedIndex
         // A mode setting alone does not identify a speckle scan. A previous
         // session, an empty plugin or concurrent laser input cannot qualify.
@@ -439,7 +439,7 @@ private struct IRMatchLog {
         guard !unordered else { return [] }
         return spans.indices.compactMap { i in
             let span = spans[i], m = earlier[i]
-            guard m.orderedResults(through: span.exit), let last = m.last else { return nil }
+            guard m.orderedResults(through: span.exit, combined: span.combined), let last = m.last else { return nil }
             let silent = span.silenceEnd.flatMap { $0 >= last ? Double($0 - last) / 1000 : nil }
             return MatchingRound(start: clock.text(span.start), combined: span.combined,
                                  alternateLines: span.alternateLines,
@@ -458,6 +458,8 @@ private struct IRMatches {
     private(set) var longGaps = 0, longestGapMS = -1, peakFailures = -1
     private var mainTime, mainImage: Int?
     private(set) var streak = 0
+    private var adjacentFailure: Int?
+    private var swappedFailures = false
     private var ambiguous = false
     private var stalled = false
     var invalid = false
@@ -490,15 +492,29 @@ private struct IRMatches {
         // Recovery can report a second result for an older image. It ends a
         // failure streak, but cannot split a gap in the main thread's output.
         streak = bad ? streak + 1 : 0
+        // Separate workers can log failures for N+1 then N. Accept that pair
+        // only for hybrid display, with a previously unused N, the same success
+        // index and strictly increasing timestamps. Keep the high-water mark.
+        let expectedFailure = adjacentFailure
+        adjacentFailure = nil
         if !recovery {
             if let mainTime, let mainImage {
                 let gap = t - mainTime
-                if gap <= 0 || image <= mainImage { ambiguous = true }
+                if gap <= 0 { ambiguous = true }
+                if image <= mainImage {
+                    if bad && image == expectedFailure && n == index {
+                        swappedFailures = true
+                    } else {
+                        ambiguous = true
+                    }
+                } else if bad && successes > 0 && n == index && image > mainImage + 1 {
+                    adjacentFailure = image - 1
+                }
                 if gap > 200 { longGaps += 1 }
                 longestGapMS = max(longestGapMS, gap)
             }
             mainTime = t
-            mainImage = image
+            mainImage = max(mainImage ?? image, image)
             peakFailures = max(peakFailures, streak)
         }
         if bad { failures += 1; return }
@@ -525,13 +541,14 @@ private struct IRMatches {
         if recent.count > 512 { recent.removeFirst(256) }
     }
 
-    func orderedResults(through limit: Int) -> Bool {
+    func orderedResults(through limit: Int, combined: Bool) -> Bool {
+        guard combined || !swappedFailures else { return false }
         guard !invalid, !ambiguous, !unconfirmedJump, let last, mainTime != nil else { return false }
         return last <= limit
     }
 
     func validInterval(start: Int, exit: Int?) -> Bool {
-        guard !invalid, !stalled, !ambiguous, !skippedIndex, let exit,
+        guard !invalid, !stalled, !ambiguous, !swappedFailures, !skippedIndex, let exit,
               let firstSuccess, let lastSuccess, let last else { return false }
         return firstSuccess - start <= 8_000 && last <= exit && exit - lastSuccess <= 8_000
     }
