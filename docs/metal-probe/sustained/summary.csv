@@ -1,0 +1,5 @@
+test,size,count,fair_us,cold_us
+sustained_device,786432,129,7158.583,7006.218
+sustained_device,786432,513,25018.062,24526.51
+sustained_stream,786432,129,7143.437,7083.833
+sustained_stream,786432,513,24197.26,24599.156

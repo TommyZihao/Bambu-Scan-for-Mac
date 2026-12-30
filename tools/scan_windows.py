@@ -26,6 +26,9 @@ class Window:
     records. This does not establish that a project was saved.
     Codes are event totals, not inferred per-frame labels. Failed frames contain
     (laser timestamp, marker count) only when every failure can be accounted for.
+    The last three counters describe observed rows even for incomplete scans.
+    Only laser IDs with exactly one marker row enter the two marker counts.
+    All three remain unknown without marker or failure rows in this interval.
     """
     start_ns: int
     end_ns: int
@@ -38,6 +41,9 @@ class Window:
     paused_ns: Optional[int] = None
     failure_codes: dict[int, int] = field(default_factory=dict)
     failed_frames: list[tuple[int, int]] = field(default_factory=list)
+    matched_markers: int = -1
+    zero_markers: int = -1
+    observed_failures: int = -1
 
 
 _MS = 1_000_000
@@ -193,20 +199,27 @@ def parse_windows(wine: Iterable[str], laser: Iterable[str] = (),
         hi = min(last + 600 * _MS, upper)
         seen = {}
         peak_markers = -1
-        duplicate = False
-        for j in range(bisect_left(markers, (lo,)), bisect_left(markers, (hi + 1,))):
+        duplicates = set()
+        first_marker = bisect_left(markers, (lo,))
+        after_markers = bisect_left(markers, (hi + 1,))
+        for j in range(first_marker, after_markers):
             _, frame_id, value = markers[j]
             if frame_id in group:
                 if frame_id in seen:
-                    duplicate = True
+                    duplicates.add(frame_id)
                 seen[frame_id] = value
                 peak_markers = max(peak_markers, value)
+        # An ambiguous ID contributes neither a match nor a zero. Preserve the
+        # historical peak over all marker rows for laser IDs in this segment.
+        for frame_id in duplicates:
+            del seen[frame_id]
         first_error = bisect_left(failures, (lo,))
         after_errors = bisect_left(failures, (hi + 1,))
         missed = after_errors - first_error
         codes = Counter(failures[j][1] for j in range(first_error, after_errors)
                         if failures[j][1] is not None)
-        aligned = not duplicate and len(seen) == len(group) and missed <= len(group)
+        observed = first_marker < after_markers or missed > 0
+        aligned = len(seen) == len(group) and missed <= len(group)
         failed_frames = []
         if aligned and missed and sum(codes.values()) == missed:
             # Worker messages are interleaved. Join only by unique IDs inside
@@ -223,7 +236,10 @@ def parse_windows(wine: Iterable[str], laser: Iterable[str] = (),
                 peak = max(peak, value)
         result.append(Window(first, last, times, paused is not None and aligned,
                              missed if aligned else -1, peak, peak_markers, started, paused,
-                             dict(codes), failed_frames))
+                             dict(codes), failed_frames,
+                             matched_markers=len(seen) if observed else -1,
+                             zero_markers=sum(value == 0 for value in seen.values()) if observed else -1,
+                             observed_failures=missed if observed else -1))
     return result
 
 

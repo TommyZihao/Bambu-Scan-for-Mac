@@ -96,9 +96,12 @@ final class ScanMonitor: @unchecked Sendable {
 
         cached = nil
         let stats = parse(base)
-        // A pause can appear in wine.log after the final plugin writes.
-        // Never cache an unfinished interval or one read while the plugins changed.
-        if let stats, stats.complete, let before, let after = signature(base), after.matches(before) {
+        // A confirmed pause can have gaps in the marker log. Cache that
+        // snapshot for display only. Late plugin writes or status transitions
+        // invalidate it, and BackupTrigger still requires a complete scan.
+        if let stats, stats.complete || (stats.paused && stats.matchedMarkers >= 0 &&
+                                         stats.matchedMarkers < stats.frames),
+           let before, let after = signature(base), after.matches(before) {
             cached = (after, stats)
         }
         return stats

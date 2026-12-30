@@ -134,7 +134,7 @@ struct Dashboard: View {
         HStack {
             VStack(alignment:.leading,spacing:4) {
                 Text(Device.advice(status:model.device,link:model.link))
-                Text(model.running ? "切换配置后，请保存并重启 Bambu Scan。" : "首次启动需等待 Metal 编译完成。")
+                Text(model.running ? "已在运行，无需再次启动。更改配置下次启动生效。" : "首次启动需等待 Metal 编译完成。")
                     .foregroundStyle(.secondary)
             }
                 .font(.callout).foregroundStyle(.secondary)
@@ -209,7 +209,8 @@ struct Dashboard: View {
             }
             HStack(spacing:8) {
                 Image(systemName:"info.circle")
-                Text(s.complete ? "已检测到暂停或结束。激光处理速率不代表成功拼接帧率或项目保存状态。" : "日志区间不完整或采集中。横线表示暂无数据，激光帧数不等于成功拼接数。")
+                Text(s.coverageAdvice ?? (s.complete ? "已检测到暂停或结束。输入帧率无法说明拼接质量或保存状态。" : "采集中或日志不完整。横线表示缺少数据。"))
+                    .fixedSize(horizontal:false,vertical:true)
             }.foregroundStyle(.secondary).font(.callout)
         } else {
             Text("扫描后会在此显示本机日志中的激光帧数、标记点和点云统计。")

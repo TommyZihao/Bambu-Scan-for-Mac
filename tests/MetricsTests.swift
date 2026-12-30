@@ -98,6 +98,13 @@ private enum MetricsTests {
     }
 
     private static func run() throws {
+        try test("existing initializer has no assumed marker or pause data") { _ in
+            let old = ScanStats(start: a, end: b, frames: 2, seconds: 0.05, fps: 20, markerMax: 1,
+                                failures: -1, pointPeak: 8, complete: false, tailFailures: -1)
+            try check(old.matchedMarkers == -1 && old.zeroMarkers == -1 && old.observedFailures == -1,
+                      "missing diagnostic fields were treated as observations")
+            try check(!old.paused && old.coverageAdvice == nil, "old initializer implied a current pause")
+        }
         try test("empty folder, non-laser data and incomplete input") { f in
             try check(ScanStats.recent(base: f.base) == nil, "empty folder became a scan")
             try f.write("[\(a)] laser3d num(filter) = 2, frame id = 12\n" +
@@ -115,6 +122,9 @@ private enum MetricsTests {
             try check(s.start == a && s.end == c && s.frames == 3, "wrong sequence")
             try check(abs(s.seconds - 0.1) < 0.0001 && abs(s.fps - 20) < 0.0001, "invented a skipped frame")
             try check(s.markerMax == 6 && s.failures == 1 && s.pointPeak == 60 && s.complete, "wrong join")
+            try check(s.paused && s.matchedMarkers == 3 && s.zeroMarkers == 0 && s.observedFailures == 1,
+                      "unrelated rows counted as diagnostics")
+            try check(s.coverageAdvice == nil, "fully aligned markers triggered an incomplete warning")
         }
         try test("failed marker tracking still has reconstruction frames") { f in
             try f.write(frame(a, 1) + frame(b, 2), to: f.laser)
@@ -123,6 +133,75 @@ private enum MetricsTests {
             let s = try f.stats()
             try check(s.complete && s.frames == 2 && s.failures == 2 && s.markerMax == 1 && s.pointPeak == 0,
                       "zero points must be distinguishable from missing point data")
+            try check(s.matchedMarkers == 2 && s.zeroMarkers == 1 && s.observedFailures == 2,
+                      "zero marker rows were treated as missing")
+        }
+        try test("three missing initial markers retain partial observations at pause") { f in
+            try f.write(frame(a, 1) + frame(a, 2) + frame(b, 3) + frame(b, 4) + frame(c, 5), to: f.laser)
+            try f.write(marker(b, 4, 6) + marker(c, 5, 2), to: f.matches)
+            try f.write(pause(stop), to: f.wine)
+            let s = try f.stats()
+            try check(s.paused && !s.complete && s.frames == 5, "pause and alignment were conflated")
+            try check(s.matchedMarkers == 2 && s.zeroMarkers == 0 && s.observedFailures == 0,
+                      "partial marker coverage was discarded")
+            try check(s.failures == -1 && s.tailFailures == -1 && s.advice == nil, "partial data implied success")
+            try check(s.coverageAdvice == "已暂停，2/5 帧能核对标记点。请手动备份并保存项目。", "missing pause advice")
+            try f.write(point(b, 3), to: f.wine)
+            let active = try f.stats()
+            try check(!active.paused && active.coverageAdvice == nil, "partial active scan triggered a warning")
+        }
+        try test("missing tracking and failure-only evidence stay distinct") { f in
+            try f.write(frame(a, 4) + frame(b, 5), to: f.laser)
+            try f.write(pause(stop), to: f.wine)
+            let absent = try f.stats()
+            try check(absent.paused && !absent.complete && absent.matchedMarkers == -1 &&
+                      absent.zeroMarkers == -1 && absent.observedFailures == -1, "missing file yielded zero")
+            try check(absent.coverageAdvice?.contains("缺少") == true, "missing records need separate advice")
+            try f.write(miss(stop) + marker(stop, 4, 0), to: f.matches)
+            let outside = try f.stats()
+            try check(outside.matchedMarkers == -1 && outside.zeroMarkers == -1 && outside.observedFailures == -1,
+                      "outside evidence contaminated a scan")
+            try f.write(miss(b) + miss(c), to: f.matches)
+            let errors = try f.stats()
+            try check(errors.matchedMarkers == 0 && errors.zeroMarkers == 0 && errors.observedFailures == 2 &&
+                      errors.failures == -1 && !errors.complete, "failure lines became verified frame results")
+        }
+        try test("all repeated marker IDs are excluded from coverage and zero totals") { f in
+            try f.write(frame(a, 1) + frame(b, 2) + frame(c, 3), to: f.laser)
+            try f.write(marker(a, 1, 0) + marker(a, 1, 9) + marker(b, 2, 0) +
+                        String(repeating: marker(c, 3, 0), count: 3) + miss(c), to: f.matches)
+            try f.write(pause(stop), to: f.wine)
+            let s = try f.stats()
+            try check(s.matchedMarkers == 1 && s.zeroMarkers == 1 && s.observedFailures == 1,
+                      "duplicate marker ID was counted")
+            try check(s.markerMax == 9 && s.failures == -1 && !s.complete && s.paused,
+                      "historical peak or strict alignment changed")
+        }
+        try test("a pause requires both laser and status window coverage") { f in
+            func sparseTail(_ url: URL, capMiB: UInt64, _ rows: String) throws {
+                try f.write("", to: url)
+                let file = try FileHandle(forWritingTo: url)
+                defer { try? file.close() }
+                try file.seek(toOffset: capMiB << 20)
+                try file.write(contentsOf: Data(("\n" + rows).utf8))
+            }
+            let frames = frame(a, 1) + frame(b, 2)
+            try f.write(marker(a, 1, 4), to: f.matches)
+            try f.write(pause(stop), to: f.wine)
+            try sparseTail(f.laser, capMiB: 24, frames)
+            let cutLaser = try f.stats()
+            try check(!cutLaser.paused && cutLaser.coverageAdvice == nil, "truncated laser window gave pause advice")
+            try f.write(frames, to: f.laser)
+            try sparseTail(f.wine, capMiB: 12, pause(stop))
+            let cutStatus = try f.stats()
+            try check(!cutStatus.paused && cutStatus.coverageAdvice == nil, "truncated status window gave pause advice")
+            try f.write(pause(stop), to: f.wine)
+            try sparseTail(f.matches, capMiB: 32, marker(a, 1, 0) + miss(b))
+            let cutMatches = try f.stats()
+            try check(cutMatches.paused && !cutMatches.complete && cutMatches.failures == -1,
+                      "partial tracking file determined pause or verified outcomes")
+            try check(cutMatches.matchedMarkers == 1 && cutMatches.zeroMarkers == 1 &&
+                      cutMatches.observedFailures == 1, "visible observations were discarded")
         }
         try test("live update, duplicate laser row, missing companion files") { f in
             try f.write(frame(a, 4) + frame(a, 4) + frame(b, 5).trimmingCharacters(in: .newlines), to: f.laser)
@@ -144,6 +223,8 @@ private enum MetricsTests {
             try f.write(marker(a, 2, 5) + marker(b, 3, 1) + miss(b) + miss(b) + miss(b), to: f.matches)
             let irregular = try f.stats()
             try check(!irregular.complete && irregular.failures == -1, "more failures than frames")
+            try check(irregular.matchedMarkers == 2 && irregular.observedFailures == 3 &&
+                      irregular.coverageAdvice == nil, "excess failure lines implied missing marker rows")
         }
         try test("frame sequence reset, inactivity gap and session fallback") { f in
             try f.write(frame(a, 55) + frame(b, 0) + frame(c, 1), to: f.laser)
@@ -175,9 +256,10 @@ private enum MetricsTests {
             let s = try f.stats()
             try check(s.start == c && s.frames == 1 && s.complete, "two scans were merged")
             try check(s.markerMax == 6 && s.pointPeak == 10 && s.failures == 0, "prior scan contaminated totals")
+            try check(s.paused && s.matchedMarkers == 1 && s.observedFailures == 0, "prior scan diagnostics carried over")
             try f.write(first + second + status("2028-02-29 10:00:02.200", "8 to 7"), to: f.wine)
             let resumed = try f.stats()
-            try check(!resumed.complete, "resumed scan retained a stale pause")
+            try check(!resumed.complete && !resumed.paused, "resumed scan retained a stale pause")
         }
         try test("backup window requires a current and still paused segment") { f in
             try f.write(frame(a, 1) + frame(b, 2), to: f.laser)
@@ -209,6 +291,7 @@ private enum MetricsTests {
             try f.write(paused + status(later, "8 to 0"), to: f.wine)
             let historical = try f.stats()
             try check(historical.complete, "exit erased a finished scan")
+            try check(!historical.paused && historical.coverageAdvice == nil, "exit left a current pause")
             try check(historical.backupWindow(base: f.base, since: since, now: now) == nil,
                       "exited project was backed up")
             let resumed = status(later, "8 to 7")
@@ -221,6 +304,8 @@ private enum MetricsTests {
                 paused + status("2028-02-30 12:00:00.000", "7 to 8")
             ] {
                 try f.write(invalid, to: f.wine)
+                let updated = try f.stats()
+                try check(!updated.paused && updated.coverageAdvice == nil, "invalid or superseded pause indicated")
                 try check(stats.backupWindow(base: f.base, since: since, now: now) == nil,
                           "invalid or superseded pause was accepted")
             }
@@ -249,6 +334,19 @@ private enum MetricsTests {
                             "[\(c)] laser3d num(src) = 4, frame id = 0bad\n", to: f.laser)
                 let s = try f.stats()
                 try check(s.frames == 2 && abs(s.fps - 50) < 0.0001, "invalid calendar/time or ID accepted")
+            }
+        }
+        try test("word boundaries, repeated anchors and CRLF") { f in
+            for pad in 0..<32 {
+                let prefix = String(repeating: "S", count: pad) + " == = 23 = "
+                let first = prefix + frame(a, 1).replacingOccurrences(of: "\n", with: "\r\n")
+                let second = prefix + frame(b, 2)
+                try f.write("\n" + first + "\n" + second + String(repeating: "=", count: pad) + "\n", to: f.laser)
+                try f.write(prefix + marker(a, 1, 0) + prefix + miss(a) + prefix + marker(b, 2, 3), to: f.matches)
+                try f.write(prefix + point(b, 123) + prefix + pause(stop), to: f.wine)
+                let s = try f.stats()
+                try check(s.complete && s.paused && s.frames == 2 && s.failures == 1 && s.zeroMarkers == 1 &&
+                          s.pointPeak == 123 && s.markerMax == 3, "field or LF moved across a word boundary")
             }
         }
         try test("chunk-crossing records, oversized lines and malformed bytes") { f in

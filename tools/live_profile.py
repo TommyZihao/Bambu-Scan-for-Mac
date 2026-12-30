@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from metal_probe import ROOT, build, engine_path, parse_rows, run_probe
-from profile_report import Timeline, report, verify_control, timeline_html
+from profile_report import RECORD, Timeline, report, verify_control, timeline_html
 from scan_windows import read_windows
 
 BASE = Path.home() / "Library/Application Support/BambuScan"
@@ -78,53 +78,115 @@ def prepare(session):
 
 
 def render(session, windows, launched, done):
-    paths = sorted((session/"samples").glob("bridge-*.s1trace"))
+    """Rebuild from the latest files, independently of any in-process preview."""
+    _render(session, windows, launched, done, preview=False, allow_partial=True)
+
+
+def _render(session, windows, launched, done, *, preview, allow_partial):
+    paths = []
+    incomplete = False
+    for path in sorted((session/"samples").glob("bridge-*.s1trace")):
+        try:
+            size = path.lstat().st_size
+        except FileNotFoundError:
+            incomplete = True
+            continue
+        if size < RECORD.size or size % RECORD.size:
+            incomplete = True
+        if size >= RECORD.size:
+            paths.append(path)
     if not paths:
         return
     for w in windows:
-        if w.start_ns < launched or w.paused_ns is None or (w.start_ns, w.end_ns) in done:
+        key = w.start_ns, w.end_ns
+        if (key in done or w.paused_ns is None or
+                not launched <= w.start_ns <= w.end_ns <= w.paused_ns or
+                (w.started_ns is not None and not launched <= w.started_ns <= w.start_ns)):
+            continue
+        if not allow_partial and (not w.complete or incomplete):
             continue
         data = Timeline(w)
-        data.ingest(paths)
-        if data.first is None or data.first > w.end_ns or data.last < w.start_ns:
+        try:
+            data.ingest(paths)
+        except FileNotFoundError:
+            return
+        except ValueError as error:
+            # A concurrent truncation can invalidate a size-bounded read.
+            # Keep format, privacy and clock errors fatal.
+            if str(error) in ("Empty trace", "Trace changed during read"):
+                return
+            raise
+        if (not data.sources or data.first is None or data.first < launched
+                or data.first > w.end_ns or data.last < w.start_ns):
             continue
-        folder = Path(tempfile.mkdtemp(prefix=f"scan-{len(done)+1:02d}-", dir=session))
+        data.pending |= incomplete
+        covered = w.complete and data.covers_window and not (incomplete or data.truncated)
+        if not covered and not allow_partial:
+            continue
+        if preview:
+            kind, label = "preview", "暂停预览" if covered else "暂停预览（记录不完整）"
+        elif covered and not data.pending:
+            kind, label = "scan", "最终报告"
+        else:
+            kind, label = "partial", "记录不完整"
+        # An incomplete snapshot must not block a later, complete one. Never
+        # rewrite a preview or a user's edits when more data becomes available.
+        if not covered or (data.pending and not preview):
+            key += (w.complete, w.failures, w.peak_points, len(w.frame_ns), w.matched_markers,
+                    w.zero_markers, w.observed_failures, data.last, data.seen)
+        if key in done:
+            continue
+        folder = Path(tempfile.mkdtemp(prefix=f"{kind}-{len(done)+1:02d}-", dir=session))
         message = report(data)
-        (folder/"report.md").write_text("# S1 实测记录\n\n" + message + "\n", encoding="utf-8")
+        with (folder/"report.md").open("x", encoding="utf-8") as stream:
+            stream.write(f"# S1 实测记录 · {label}\n\n{message}\n")
         data.export(folder/"frames.csv")
-        (folder/"timeline.html").write_text(timeline_html(data), encoding="utf-8")
-        print(message, "\n报告目录", folder, flush=True)
-        done.add((w.start_ns, w.end_ns))
+        html = timeline_html(data).replace("<title>", f"<title>{label} · ", 1)
+        with (folder/"timeline.html").open("x", encoding="utf-8") as stream:
+            stream.write(html.replace("<h1>", f"<h1>{label} · ", 1))
+        print(f"{label}\n{message}\n报告目录", folder, flush=True)
+        done.add(key)
 
 
 class Stops:
     """Watch only new bytes for UI transitions. Parse the plugin logs after a stop."""
     def __init__(self, path):
         self.path, self.offset, self.key, self.tail = path, 0, None, b""
+        self.anchor = b""
 
     def changed(self):
         try:
             if self.path.resolve() != self.path:
+                self.key = None
                 return False
             with self.path.open("rb") as f:
                 st = os.fstat(f.fileno())
                 key = st.st_dev, st.st_ino
-                if self.key != key or st.st_size < self.offset:
-                    self.key, self.offset, self.tail = key, 0, b""
-                f.seek(max(self.offset, st.st_size - (4 << 20)))
-                chunk = self.tail + f.read(4 << 20)
+                # copytruncate can truncate and regrow beyond the previous
+                # offset between polls, retaining the original inode.
+                f.seek(self.offset - len(self.anchor))
+                if (self.key != key or st.st_size < self.offset or
+                        f.read(len(self.anchor)) != self.anchor):
+                    self.key, self.offset, self.tail, self.anchor = key, 0, b"", b""
+                start = max(self.offset, st.st_size - (4 << 20))
+                if start > self.offset:
+                    self.tail = self.anchor = b""
+                f.seek(start)
+                block = f.read(st.st_size - start)
                 self.offset = f.tell()
-        except OSError:
+                self.anchor = (self.anchor + block[-128:])[-128:]
+        except (OSError, RuntimeError):
+            self.key = None
             return False
+        chunk = self.tail + block
         head, _, tail = chunk.rpartition(b"\n")
         self.tail = tail[-128:]
-        return bool(re.search(rb"Scan status changed from 7 to (?!7\b)\d+", head))
+        return bool(re.search(rb"Scan status changed from 7 to (?!7\b)[0-9]{1,3}[ \t\r]*$", head, re.M))
 
 
 def watch(session, launched):
-    done = set()
+    previews = set()
     stops = Stops(BASE/"Logs/wine.log")
-    stops.changed()  # Ignore the previous session. New scans are also filtered by time.
     running = loaded = False
     last_exit = None
     retry = 0
@@ -144,15 +206,22 @@ def watch(session, launched):
             print("临时计时库已加载。设备在线后请手持扫描，暂停后等待报告。", flush=True)
         if stops.changed():
             retry = 3
-        if loaded and retry:
-            time.sleep(.5)
-            render(session, read_windows(BASE), launched, done)
+            ready = time.monotonic() + 1.5
+        if loaded and retry and time.monotonic() >= ready:
+            _render(session, read_windows(BASE), launched, previews, preview=True, allow_partial=retry == 1)
             retry -= 1
+            ready = time.monotonic() + 2
         time.sleep(1)
+    # The bridge flushes its final buffered records on unload. Re-read even
+    # scans that had full frame coverage in an earlier, still-open trace.
+    done = set()
     if loaded:
         render(session, read_windows(BASE), launched, done)
     if not done:
-        print("未找到同一时段的暂停扫描和计时数据。没有用旧记录替代。")
+        if previews:
+            print("退出时无法重新核对记录，已保留暂停预览。")
+        else:
+            print("未找到同一时段的暂停扫描和计时数据。没有用旧记录替代。")
     if not busy():
         shutil.rmtree(session/"wine")
 
@@ -203,6 +272,7 @@ def main():
             return
         if busy():
             raise RuntimeError("Bambu Scan 已启动，未开启第二个实例。")
+        print("本次直接启动 Bambu Scan，无需在 S1 扫描助手中再次启动。", flush=True)
         print("本次记录保存在", session, flush=True)
         launched = time.time_ns()
         (session/"started").write_text(str(launched))

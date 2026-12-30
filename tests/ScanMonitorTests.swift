@@ -122,8 +122,27 @@ import Foundation
 
         try put(frame1 + frame2, laser) // Same mtime, changed size.
         precondition(read()?.frames == 2 && read()?.complete == false)
+        let pausedCount = parses
+        var trigger = BackupTrigger()
+        precondition(!trigger.update(sample("2029", "2029"), enabled: true, running: true))
+        for _ in 0..<3 {
+            try append("device heartbeat\n")
+            let partial = read()
+            precondition(partial?.paused == true && partial?.matchedMarkers == 1)
+            precondition(partial?.failureRatio == nil && partial?.coverageAdvice != nil)
+            precondition(!trigger.update(partial, enabled: true, running: true))
+            precondition(parses == pausedCount)
+        }
+        try append("[" + d + "] Scan status changed from 8 to 7\n")
+        precondition(read()?.paused == false && parses == pausedCount + 1)
+        precondition(read()?.paused == false && parses == pausedCount + 2)
+        try put(point(42) + stop, wine)
+        precondition(read()?.paused == true && read()?.complete == false)
         try put(mark1 + mark2, match)
         precondition(read()?.complete == true && read()?.markerMax == 3)
+        precondition(trigger.update(read(), enabled: true, running: true))
+        precondition(!trigger.update(read(), enabled: true, running: true))
+        print("PASS paused marker gaps, late results, resume and unchanged backup requirements")
         try put(mark1 + mark2.replacingOccurrences(of: "= 3,", with: "= 7,"), match, 1_000_002)
         precondition(read()?.markerMax == 7)
         try put(frame1 + frame2.replacingOccurrences(of: b, with: c), laser, 1_000_004)

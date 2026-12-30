@@ -23,6 +23,7 @@ final class ScanModel: ObservableObject {
     @Published var hasBackups = false
     @Published var backupFolder = ProjectBackup.root(in: Runtime.support)
     private let monitor = ScanMonitor()
+    private let links = LinkMonitor()
     private let polling = DispatchQueue(label: "S1.Metrics", qos: .utility)
     private let snapshots = DispatchQueue(label: "S1.Backup", qos: .utility)
     private var trigger = BackupTrigger()
@@ -31,7 +32,8 @@ final class ScanModel: ObservableObject {
     private var refreshing = false
 
     func start(profile: Profile, automatically: Bool) {
-        let shouldLaunch = !began && automatically && !NSEvent.modifierFlags.contains(.option)
+        let shouldLaunch = !began && automatically && !CommandLine.arguments.contains("--dashboard")
+            && !NSEvent.modifierFlags.contains(.option)
         began = true
         refresh(launchAfterCheck: shouldLaunch ? profile : nil)
     }
@@ -47,14 +49,17 @@ final class ScanModel: ObservableObject {
         refreshing = true
         let launch = Runtime.activeApp?.launchDate
         running = Runtime.isRunning
-        if session != launch { resetBackupTrigger() }
+        if session != launch {
+            resetBackupTrigger()
+            link = launch == nil ? .idle : .waiting
+        }
         let force = session != launch || full
         session = launch
-        let monitor = self.monitor, backup = ProjectBackup.root(in: Runtime.support)
+        let monitor = self.monitor, links = self.links, backup = ProjectBackup.root(in: Runtime.support)
         polling.async {
             let mac = full ? S1Install.findMac() : nil
             let rosetta = full && Runtime.rosetta
-            let link = LinkState.load(base:Runtime.base,since:launch)
+            let link = links.recent(base: Runtime.base, since: launch, force: force)
             let stats = monitor.recent(base: Runtime.base, force: force)
             let live = LiveMetrics.sample()
             let previous = Runtime.support.appendingPathComponent("BambuScan Backups")
@@ -68,13 +73,14 @@ final class ScanModel: ObservableObject {
                 guard !self.busy else { return }
                 if full {self.mac = mac; self.rosetta = rosetta}
                 self.device = device
-                self.link = link
+                let active = Runtime.activeApp
+                self.running = active != nil
+                self.link = active?.launchDate == launch ? link : (self.running ? .waiting : .idle)
                 self.stats = stats
                 if live != self.live { self.live = live }
                 self.backupFolder = folder
                 self.hasBackups = hasBackups
                 self.installed = Runtime.hasEXE
-                self.running = Runtime.isRunning
                 self.ready = true
                 if let launchAfterCheck, self.rosetta, !self.setup, !self.running {
                     self.launch(launchAfterCheck)

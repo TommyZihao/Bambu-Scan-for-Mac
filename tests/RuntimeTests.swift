@@ -63,9 +63,10 @@ import Foundation
         ]
         for (contents, expected) in tests {
             let actual = try state(contents)
-            precondition(actual == expected, "Device state expected \\(expected), got \\(actual)")
+            precondition(actual == expected, "Device state expected \(expected), got \(actual)")
         }
         precondition(LinkState.load(base:scratch,since:Date.distantFuture) == .waiting)
+        try testLinkPolling(base: scratch, launch: launch, fresh: fresh, left: left, stale: stale)
         try fm.moveItem(at: log, to: scratch.appendingPathComponent("other.log"))
         try fm.createSymbolicLink(at: log, withDestinationURL: scratch.appendingPathComponent("other.log"))
         precondition(LinkState.load(base: scratch, since: launch) == .waiting)
@@ -101,5 +102,110 @@ import Foundation
         } catch is HelperFailure {}
         precondition(!fm.fileExists(atPath:scratch.appendingPathComponent("forbidden").path))
         print("PASS CSV privacy and rejection of unexpected runtime")
+    }
+
+    static func testLinkPolling(base: URL, launch: Date, fresh: String, left: String, stale: String) throws {
+        let file = base.appendingPathComponent("Logs/wine.log")
+        let fm = FileManager.default
+        let cap = 4 << 20
+        var reads = 0
+        let monitor = LinkMonitor { reads += $0 }
+        func poll(_ since: Date? = launch, force: Bool = false) -> LinkState {
+            reads = 0
+            return monitor.recent(base: base, since: since, force: force)
+        }
+        func write(_ data: Data, at offset: UInt64? = nil, truncate: Bool = false) throws {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            if truncate { try writer.truncate(atOffset: 0) }
+            if let offset { try writer.seek(toOffset: offset) } else { try writer.seekToEnd() }
+            try writer.write(contentsOf: data)
+        }
+
+        // A previous successful handshake must age out of the search window.
+        try write(Data(fresh.utf8), truncate: true)
+        precondition(poll() == .online)
+        let block = Data(String(repeating: "log\n", count: 1 << 15).utf8)
+        try write(block)
+        precondition(poll() == .online)
+        try write(Data(String(repeating: "log\n", count: (cap - block.count) / 4).utf8))
+        precondition(poll() == .unknown && reads == cap)
+        let cold = reads
+        precondition(poll() == .unknown && reads <= 4096)
+        let unchanged = reads
+        let extra = Data("ordinary log line\n".utf8)
+        try write(extra)
+        precondition(poll() == .unknown && reads <= extra.count + 4096)
+        let appended = reads
+        precondition(poll(force: true) == .unknown && reads == cap)
+        print("PASS device log bytes cold=\(cold) unchanged=\(unchanged) +\(extra.count)=\(appended) forced=\(reads)")
+
+        try write(Data(fresh.utf8.dropLast()))
+        precondition(poll() == .unknown && reads < 8192)
+        try write(Data([10]))
+        precondition(poll() == .online)
+        try write(Data(left.utf8))
+        precondition(poll() == .offline)
+        try write(Data(fresh.replacingOccurrences(of: "online=true", with: "online=?").utf8))
+        precondition(poll() == .unknown)
+        try write(Data(stale.utf8))
+        precondition(poll() == .waiting)
+
+        // Same inode and size, unchanged tail, even the original mtime restored.
+        try write(block, truncate: true)
+        precondition(poll() == .unknown && reads == block.count)
+        let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        try write(Data(fresh.utf8), at: 4096)
+        try fm.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        precondition(poll() == .online)
+        precondition(poll(launch.addingTimeInterval(1)) == .waiting)
+        precondition(poll(nil) == .idle && reads == 0)
+        precondition(poll() == .online)
+        try write(Data(left.utf8), at: 4096)
+        precondition(poll() == .offline)
+
+        // The old EOF is now in the middle of an unrelated, longer log.
+        try write(block, truncate: true)
+        precondition(poll() == .unknown)
+        try write(Data(fresh.utf8) + Data(repeating: 10, count: block.count + 2048), truncate: true)
+        precondition(poll() == .online)
+        try write(block, truncate: true)
+        precondition(poll() == .unknown)
+        try (Data(left.utf8) + block).write(to: file, options: .atomic)
+        precondition(poll() == .offline)
+        try write(block, truncate: true)
+        precondition(poll() == .unknown)
+        let alias = base.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: base)
+        precondition(monitor.recent(base: alias, since: launch) == .waiting)
+        precondition(poll() == .unknown && reads == block.count)
+
+        // The timestamp and marker can straddle a block or a previous EOF.
+        try write(Data(fresh.utf8.prefix(106)))
+        precondition(poll() == .unknown)
+        try write(Data(fresh.utf8.dropFirst(106)) + block.prefix(65_472))
+        precondition(poll() == .online)
+        let damaged = left.replacingOccurrences(of: "home_block", with: String(repeating: "x", count: 12_000))
+        try write(Data(damaged.utf8) + block.prefix(55_000))
+        precondition(poll() == .unknown)
+        // A concurrent rewrite must not publish the online result already read.
+        try write(Data(fresh.utf8), truncate: true)
+        let racing = LinkMonitor { _ in try! write(Data(left.utf8), truncate: true) }
+        precondition(racing.recent(base: base, since: launch) == .unknown)
+        precondition(poll() == .offline)
+
+        // Bounded revalidation even for a rewrite preserving the old boundary.
+        try write(block, truncate: true)
+        precondition(poll() == .unknown)
+        try write(Data(fresh.utf8), at: 4096)
+        try write(extra)
+        var found = false
+        for _ in 0..<24 {
+            let state = poll()
+            if state == .online { found = true; break }
+            precondition(state == .unknown)
+        }
+        precondition(found)
+        print("PASS device polling across partial records, restarts, rewrites, rotation, symlinks and expiry")
     }
 }

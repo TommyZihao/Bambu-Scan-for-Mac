@@ -14,6 +14,20 @@ struct ScanStats: Sendable {
     let pointPeak: Int
     let complete: Bool
     let tailFailures: Int
+    // Partial evidence only. A missing marker row must never imply success.
+    private(set) var matchedMarkers = -1
+    private(set) var zeroMarkers = -1
+    private(set) var observedFailures = -1
+    private(set) var paused = false
+
+    var coverageAdvice: String? {
+        guard paused, !complete, frames > 0, matchedMarkers < frames else { return nil }
+        if matchedMarkers < 0 {
+            return "已暂停，缺少可核对的标记记录。请手动备份并保存项目。"
+        }
+        return "已暂停，\(matchedMarkers)/\(frames) 帧能核对标记点。请手动备份并保存项目。"
+    }
+
     var advice: String? {
         guard complete, failures > 0 else {return nil}
         if pointPeak == 0 { return "尚未形成点云。请让多个标记点同时入镜，稳定识别后再移动。" }
@@ -70,11 +84,27 @@ struct ScanStats: Sendable {
 
             var peak = -1, stopped = false, sawStatus = false
             var resumed = 0
+            var currentPause: Bool?
+            var previousTransition: Int?
             let wine = root.appendingPathComponent("Logs/wine.log")
-            let pointRead = tail(wine, root: root, cap: 12 << 20) { line in
-                let status = line.scanStatus
+            let pointRead = tail(wine, root: root, cap: 12 << 20, unfinished: { currentPause = false }) { line in
+                let transition = line.has("Scan status changed from ")
                 let points = line.has("SlotUpdateScanPointCount:1704]")
-                guard status != nil || points, let ms = line.timestamp?.milliseconds else { return true }
+                guard transition || points else { return true }
+                let status = transition ? line.scanStatus : nil
+                let time = line.timestamp?.milliseconds
+                // The newest transition must itself be a pause. An exit can
+                // preserve historical statistics without keeping a project open.
+                if transition {
+                    if currentPause == nil {
+                        currentPause = status?.from == 7 && status?.to == 8 &&
+                            time.map { (last...last + 5_000).contains($0) } == true
+                    } else if currentPause == true && previousTransition == nil {
+                        if status != nil, let time { previousTransition = time }
+                        else { currentPause = false }
+                    }
+                }
+                guard status != nil || points, let ms = time else { return true }
                 if ms < first - 1_200 { return false }
                 if let status {
                     // Leaving an already paused session preserves its historical statistics.
@@ -99,8 +129,9 @@ struct ScanStats: Sendable {
                 first = earliest.milliseconds
                 begin = earliest.text
             }
-            var high = -1, failed = 0, tailFailed = 0, duplicate = false
-            var matchedIDs = Set<Int>()
+            var high = -1, failed = 0, tailFailed = 0, observed = false
+            var markers = [Int: Int]()
+            var duplicates = Set<Int>()
             let matches = dir.appendingPathComponent("plugin_match.log")
             let matchRead = tail(matches, root: root, cap: 32 << 20) { line in
                 let marker = line.integer(after: "mark_stitch num = ")
@@ -108,11 +139,15 @@ struct ScanStats: Sendable {
                 guard marker != nil || missed, let ms = line.timestamp?.milliseconds else { return true }
                 if ms < max(first - 75, resumed) { return false }
                 if ms > last + 600 { return true }
-                if let n = marker, let id = line.integer(after: "frame id = "), ids[id] != nil {
-                    high = max(high, n)
-                    if !matchedIDs.insert(id).inserted { duplicate = true }
+                if let n = marker, let id = line.integer(after: "frame id = ") {
+                    observed = true
+                    if ids[id] != nil {
+                        high = max(high, n)
+                        if markers.updateValue(n, forKey: id) != nil { duplicates.insert(id) }
+                    }
                 }
                 if missed {
+                    observed = true
                     failed += 1
                     if ms >= last - 10_000 { tailFailed += 1 }
                 }
@@ -121,7 +156,9 @@ struct ScanStats: Sendable {
             let duration = Double(last - first) / 1000
             // An active writer may have appended a second copy of a result
             // while another frame is still pending. Compare IDs, not counts.
-            let alignedLogs = matchRead && !duplicate && matchedIDs.count == ids.count && failed <= ids.count
+            for id in duplicates { markers[id] = nil }
+            let alignedLogs = matchRead && markers.count == ids.count && failed <= ids.count
+            let paused = coverage && pointRead && currentPause == true && (previousTransition ?? first) <= first
             return ScanStats(start: begin, end: finish, frames: ids.count,
                              seconds: duration > 0 ? duration : -1,
                              fps: duration > 0 ? Double(ids.count - 1) / duration : -1,
@@ -129,7 +166,11 @@ struct ScanStats: Sendable {
                              failures: alignedLogs ? failed : -1,
                              pointPeak: pointRead ? peak : -1,
                              complete: stopped && coverage && pointRead && alignedLogs,
-                             tailFailures: duration >= 10 && alignedLogs ? tailFailed : -1)
+                             tailFailures: duration >= 10 && alignedLogs ? tailFailed : -1,
+                             matchedMarkers: observed ? markers.count : -1,
+                             zeroMarkers: observed ? markers.values.lazy.filter { $0 == 0 }.count : -1,
+                             observedFailures: observed ? failed : -1,
+                             paused: paused)
         }
         return nil
     }
@@ -171,9 +212,30 @@ struct ScanStats: Sendable {
         return first...pause.addingTimeInterval(15)
     }
 
+    // Long plugin lines are common. Skip 8 bytes at a time, then find
+    // the last LF in the matching block. Never load across a chunk boundary.
+    @inline(__always)
+    private static func previousLF(_ bytes: UnsafeRawBufferPointer, before: Int) -> Int? {
+        var index = before
+        while index >= 8 {
+            // XOR maps LF to zero. A zero byte sets at least one high bit
+            // after subtracting 1 from each lane and masking out negative lanes.
+            let word = bytes.loadUnaligned(fromByteOffset: index - 8, as: UInt64.self)
+            let x = word ^ 0x0a0a0a0a0a0a0a0a
+            if (x &- 0x0101010101010101) & ~x & 0x8080808080808080 != 0 { break }
+            index -= 8
+        }
+        while index > 0 {
+            index -= 1
+            if bytes[index] == 10 { return index }
+        }
+        return nil
+    }
+
     /// Read complete lines newest first. Ignore an unfinished final line, avoid
     /// mmap of live files, and stop as soon as we have crossed the scan boundary.
     private static func tail(_ file: URL, root: URL, cap: Int, requireLineEnd: Bool = false,
+                             unfinished: (() -> Void)? = nil,
                              _ consume: (LogLine) -> Bool) -> Bool {
         guard file.resolvingSymlinksInPath().path == file.path,
               file.path.hasPrefix(root.path + "/"),
@@ -191,11 +253,16 @@ struct ScanStats: Sendable {
                 offset -= UInt64(count)
                 try reader.seek(toOffset: offset)
                 guard var data = try reader.read(upToCount: count), data.count == count else { return false }
-                if requireLineEnd && offset + UInt64(count) == endOffset && data.last != 10 { return false }
+                if offset + UInt64(count) == endOffset && data.last != 10 {
+                    if requireLineEnd { return false }
+                    unfinished?()
+                }
                 if !fragment.isEmpty { data.append(fragment) }
                 let scanning = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
                     var end = raw.count
-                    for i in stride(from: count - 1, through: 0, by: -1) where raw[i] == 10 {
+                    var cursor = count
+                    while let i = previousLF(raw, before: cursor) {
+                        cursor = i
                         if hasLF && i + 1 < end && end - i <= 4096 &&
                             !consume(LogLine(bytes: .init(rebasing: raw[(i + 1)..<end]))) { return false }
                         hasLF = true
@@ -222,9 +289,21 @@ struct ScanStats: Sendable {
 private struct LogLine {
     let bytes: UnsafeRawBufferPointer
     func after(_ key: StaticString) -> Int? {
-        guard let start = bytes.baseAddress,
-              let p = memmem(start, bytes.count, key.utf8Start, key.utf8CodeUnitCount) else { return nil }
-        return start.distance(to: UnsafeRawPointer(p)) + key.utf8CodeUnitCount
+        let n = key.utf8CodeUnitCount
+        guard n > 0, let start = bytes.baseAddress, bytes.count >= n else { return nil }
+        let needle = key.utf8Start
+        // Numeric keys end in "=" or "= ". Check that sparse byte first
+        // and compare the complete key only at a possible match.
+        let anchor = needle[n - 1] == 61 ? n - 1 : (n >= 2 && needle[n - 2] == 61 ? n - 2 : 0)
+        var cursor = anchor
+        let limit = bytes.count - n + anchor + 1
+        while cursor < limit,
+              let p = memchr(start + cursor, Int32(needle[anchor]), limit - cursor) {
+            let i = start.distance(to: UnsafeRawPointer(p)) - anchor
+            if memcmp(start + i, needle, n) == 0 { return i + n }
+            cursor = i + anchor + 1
+        }
+        return nil
     }
     func has(_ key: StaticString) -> Bool { after(key) != nil }
     var scanStatus: (from: Int, to: Int)? {

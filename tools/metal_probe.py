@@ -79,7 +79,7 @@ def build(folder, variants, counters=False):
     return result
 
 
-def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None):
+def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None, *, sustained=False):
     # Start a fresh process per variant/run. The only persistent shader cache
     # for this experiment is in the private temporary directory.
     sock = folder/"engine.sock"
@@ -91,6 +91,8 @@ def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None):
         return sp.check_output([bridge, str(samples)], cwd=folder, env=env, text=True, timeout=180)
     if reference:
         env["S1_REFERENCE"] = "1"
+    if sustained:
+        env["S1_SUSTAINED"] = "1"
     probe = folder/("probe-arm64" if variant.startswith("arm") else "probe-x86_64")
     env.update(S1_ISOLATED_PROBE="1", BAMBUSCAN_ENGINE_SOCK=str(sock),
                BAMBUSCAN_METAL_CACHE=str(folder/"cache"), BAMBUSCAN_WLAN_SOCK=str(folder/"wlan.sock"),
@@ -123,14 +125,19 @@ def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None):
             sock.unlink(missing_ok=True)
 
 
-def parse_rows(raw, samples, reference):
+def parse_rows(raw, samples, reference, *, sustained=False):
     rows = defaultdict(list)
     for label, size, count, us in csv.reader(raw.splitlines()):
         value = float(us)
         if not math.isfinite(value) or value <= 0:
             raise RuntimeError("Invalid measurement")
         rows[label, int(size), int(count)].append(value)
-    if len(rows) != (12 if reference else 46) or any(len(vals) != samples for vals in rows.values()):
+    if sustained:
+        expected = {(kind, 786432, steps) for kind in ("sustained_device", "sustained_stream")
+                    for steps in (129, 513)}
+        if set(rows) != expected:
+            raise RuntimeError("Unexpected sustained workload")
+    if (not sustained and len(rows) != (12 if reference else 46)) or any(len(vals) != samples for vals in rows.values()):
         raise RuntimeError(f"Incomplete run with {len(rows)} groups")
     return rows
 
@@ -184,7 +191,11 @@ def main():
                       help="Validate an instrumented library on a fixed workload without reporting timing.")
     mode.add_argument("--profile", action="store_true",
                       help="Check the timing build against the unmodified fair baseline.")
+    mode.add_argument("--sustained", action="store_true",
+                      help="Compare GPU keep-warm on and off under continuous queued work.")
     args = parser.parse_args()
+    if args.sustained:
+        args.variants = ["fair", "cold"]
     if args.profile:
         args.variants = ["fair", "profile"]
     if args.verify_counters:
@@ -213,8 +224,9 @@ def main():
             names = args.variants[r % len(binaries):] + args.variants[:r % len(binaries)]
             for name in names:
                 print(r+1, name, flush=True)
-                output = run_probe(engine, folder, name, binaries[name], args.samples, args.reference)
-                rows = parse_rows(output, args.samples, args.reference)
+                output = run_probe(engine, folder, name, binaries[name], args.samples, args.reference,
+                                   sustained=args.sustained)
+                rows = parse_rows(output, args.samples, args.reference, sustained=args.sustained)
                 if name == "profile":
                     from profile_report import verify_control
                     verify_control(folder, args.samples)

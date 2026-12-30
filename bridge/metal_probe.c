@@ -106,6 +106,22 @@ static void check_points(unsigned n, unsigned passes) {
     }
 }
 
+// Continuous work with both explicit device waits and a final synchronous
+// stream batch. The extra pass keeps a partially filled final batch and
+// makes the first result a non-identity rotation even for long chains.
+static void sustained(unsigned n, unsigned passes, int all) {
+    copy_bytes(n * POINT_SIZE, 1);
+    for (unsigned r = 0; r < samples + 4; ++r) {
+        uint64_t start = now();
+        for (unsigned k = 0; k < passes; ++k) launch(n);
+        sync_gpu(all);
+        uint64_t stop = now();
+        if (r >= 4) record(all ? "sustained_device" : "sustained_stream", n, passes, stop - start);
+        if (!r) check_points(n, passes);
+    }
+    check_points(n, (samples + 4) * passes);
+}
+
 static void kernel(const char *label, unsigned n, unsigned passes, int each, int gpu, unsigned gap) {
     copy_bytes(n * POINT_SIZE, 1);
     for (unsigned r = 0; r < samples + 4; ++r) {
@@ -222,7 +238,15 @@ int main(int argc, char **argv) {
         float p[4] = {(float)(i%503)-251, (float)(i%277), (float)(i%73), (float)i};
         memcpy(input+4*i,p,sizeof(p));
     }
+    CudartFreeArgs release = {.ptr=device};
     int reference = getenv("S1_REFERENCE") != NULL;
+    if (getenv("S1_SUSTAINED")) {
+        for (unsigned passes = 129; passes <= 513; passes += 384) {
+            sustained(CAPACITY, passes, 0);
+            sustained(CAPACITY, passes, 1);
+        }
+        goto cleanup;
+    }
     if (!reference) {
         for (unsigned j=0;j<samples+4;j++) {
             for (int all=0;all<2;all++) {
@@ -262,7 +286,7 @@ int main(int argc, char **argv) {
         transfers(4096,2048,0);
         transfers(1280,960,64);
     }
-    CudartFreeArgs release = {.ptr=device};
+cleanup:
     CHECK(FREE,release);
     CHECK(EVENT_DESTROY,event);
     api[CUDART_UNIX_SHUTDOWN](NULL);

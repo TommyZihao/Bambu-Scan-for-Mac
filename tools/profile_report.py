@@ -1,4 +1,5 @@
 """Read numeric bridge samples and align them to local laser log timestamps."""
+from array import array
 from bisect import bisect_right
 from collections import Counter
 import csv
@@ -18,7 +19,7 @@ LIMIT = 128 << 20
 MS = 1_000_000
 
 
-def records(path):
+def records(path, *, allow_full=False):
     """Take a size-bounded snapshot. Live files can have a partial final record."""
     if path != path.resolve():
         raise ValueError("Trace path contains a link")
@@ -44,7 +45,7 @@ def records(path):
                     raise ValueError("Missing trace header or unsupported version")
                 if end <= 0 or end < previous or duration > end:
                     raise ValueError("Invalid timing or system clock change")
-                if kind == FULL:
+                if kind == FULL and not allow_full:
                     raise ValueError("128 MiB trace limit reached. Use a shorter session.")
                 previous = end
                 yield row
@@ -183,6 +184,10 @@ class Timeline:
         self.seen = 0
         self.first = self.last = None
         self.pending = False
+        self.truncated = False
+        self.sources = 0
+        self.covers_window = False
+        self.calls = {kind: array("Q") for kind in (*WAITS, LOCK)}
 
     def add(self, row):
         end, duration, units, kind, status = row
@@ -199,6 +204,9 @@ class Timeline:
         # for operations spanning several frame windows.
         if left <= end < right:
             self.bins[bisect_right(self.edges, end)-1].count(kind, units, status)
+            # Percentiles describe whole calls, never a piece split over bins.
+            if kind in self.calls and end - duration >= left:
+                self.calls[kind].append(duration)
         start, stop = max(left, end-duration), min(end, right)
         if start < stop:
             i = bisect_right(self.edges, start)-1
@@ -209,11 +217,26 @@ class Timeline:
                 start = boundary
 
     def ingest(self, paths):
+        # A splash process can close before the main process starts scanning.
+        # Never bridge gaps by combining the first and last stamps of different files.
         for path in paths:
-            for row in records(path):
+            begin = None
+            last = None
+            for row in records(path, allow_full=True):
+                if begin is None:
+                    begin = row[0]
+                if row[3] == FULL:
+                    self.truncated = self.pending = True
+                    break
+                last = row
                 self.add(row)
-            if row[3] != END:
+            if last is None or begin > self.edges[-1] or last[0] < self.edges[0]:
+                continue
+            self.sources += 1
+            if last[3] != END:
                 self.pending = True
+            if begin <= self.window.start_ns and last[0] >= self.window.end_ns:
+                self.covers_window = True
 
     def total(self, field):
         return sum(getattr(b, field) for b in self.bins)
@@ -246,20 +269,37 @@ def clusters(window):
     return sorted(result, key=lambda row: -row[2])
 
 
+def marker_coverage(w):
+    if w.matched_markers < 0:
+        return ""
+    n = len(w.frame_ns)
+    text = f"{w.matched_markers:,}/{n:,} 帧有唯一的标记记录，其中 {w.zero_markers:,} 帧未识别到标记点。"
+    if w.matched_markers < n:
+        text += f"其余 {n-w.matched_markers:,} 帧缺少记录或有重复，无法确定匹配结果。"
+    return text
+
+
 def report(data, with_trace=True):
     w = data.window
     n = len(w.frame_ns)
     seconds = (w.end_ns - w.start_ns) / 1e9
     rate = f"{(n-1)/seconds:.2f}" if seconds > 0 and n > 1 else "—"
+    def value(v):
+        return f"{v:,}" if v >= 0 else "未知"
     lines = [
         f"激光输入 {n:,} 帧，首末间隔 {seconds:.3f} 秒，平均 {rate} 帧/秒。",
-        f"标记点峰值 {w.peak_markers}，匹配失败事件 {w.failures} 次，点数峰值 {w.peak_points:,}。",
+        f"标记点峰值 {value(w.peak_markers)}，匹配失败事件数 {value(w.failures)}，点数峰值 {value(w.peak_points)}。",
         f"共 {len(data.bins):,} 个不同时间戳，去重后相邻间隔 P95 为 {p95(data.gaps)/MS:.2f} 毫秒。",
     ]
-    if any(x < 0 for x in (w.failures, w.peak_points, w.peak_markers)):
-        lines.append("−1 表示缺少对应日志。")
+    if w.matched_markers >= 0:
+        lines.append(marker_coverage(w))
     if not w.complete:
-        lines.append("扫描区间尚未结束或日志不完整。")
+        if w.paused_ns is None:
+            lines.append("尚未检测到暂停或结束。")
+        else:
+            lines.append("已暂停或结束，部分扫描日志无法完整核对。")
+        if w.failures < 0 and w.observed_failures >= 0:
+            lines.append(f"在可读日志中观察到 {w.observed_failures:,} 条标记匹配失败消息，无法据此推算全段成功率。")
     if w.failure_codes:
         lines.append("本段失败事件按错误码分组。 " + "，".join(
             f"{code} 共 {count} 次" for code, count in sorted(w.failure_codes.items())) + "。")
@@ -272,10 +312,14 @@ def report(data, with_trace=True):
     if not with_trace:
         lines.append("本段仅有扫描日志，无法还原桥接调用。")
         return "\n".join(lines)
-    if not data.first or data.first > w.start_ns or data.last < w.end_ns:
+    if data.sources > 1:
+        lines.append(f"同一时段有 {data.sources} 份进程记录，耗时已汇总，可能重叠。")
+    if data.truncated:
+        lines.append("计时文件已达到容量上限，仅保留了写满前的记录。")
+    if not data.covers_window:
         lines.append("计时记录没有覆盖整个扫描区间，以下仅为重叠部分。")
-    if data.pending:
-        lines.append("计时文件未正常结束，尾部可能仍在缓冲。")
+    if data.pending and not data.truncated:
+        lines.append("计时尚未收到结束标记，尾部可能仍在缓冲。")
     if not data.seen:
         return "\n".join(lines + ["没有观察到同一时段的桥接调用，无法判断计算负载。"])
     total = data.total
@@ -291,11 +335,22 @@ def report(data, with_trace=True):
         "| 主机侧测量项 | 累计毫秒 | 每输入帧平均毫秒 | 按时间窗口的 P95 毫秒 |",
         "| --- | ---: | ---: | ---: |",
     ])
-    for key, label in (("wait_ns", "同步往返"), ("async_submit_ns", "异步批次提交往返"),
+    for key, label in (("wait_ns", "同步往返合计"), ("device_wait_ns", "其中设备同步"),
+                       ("batch_wait_ns", "其中同步提交批次"), ("stream_wait_ns", "其中流同步"),
+                       ("event_wait_ns", "其中事件同步"), ("async_submit_ns", "异步批次提交往返"),
                        ("other_ipc_ns", "其他进程间请求"), ("cpu_copy_ns", "CPU 拷贝"),
                        ("narrow_ns", "其中符合窄行条件"), ("lock_ge_1us_ns", "获取锁耗时 ≥ 1 微秒")):
         values = [getattr(b, key)/MS for b in data.bins]
         lines.append(f"| {label} | {sum(values):.3f} | {sum(values)/n:.4f} | {p95(values):.4f} |")
+    if any(data.calls.values()):
+        lines.extend(["", "下表只统计起止都落在测量窗口内的完整调用。长调用可能横跨多帧。",
+                      "", "| 单次调用 | 次数 | P95 毫秒 | 最长毫秒 |",
+                      "| --- | ---: | ---: | ---: |"])
+        for kind, name in ((DEVICE, "设备同步"), (BATCH_WAIT, "同步提交批次"),
+                           (STREAM, "流同步"), (EVENT, "事件同步"), (LOCK, "获取锁 ≥ 1 微秒")):
+            values = data.calls[kind]
+            if values:
+                lines.append(f"| {name} | {len(values):,} | {p95(values)/MS:.3f} | {max(values)/MS:.3f} |")
     lines += ["", "按激光帧时间就近关联，同一时间戳的多帧共享窗口。计算可能跨帧排队。"
               "同步往返包括调度和通信，不能据此计算 GPU 执行时间。多个线程的锁等待可重叠，请勿将各行相加。"]
     if total("nonzero_status"):
@@ -312,9 +367,12 @@ def timeline_html(data):
     aligned = len(w.failed_frames) == w.failures
     step = max(1, math.ceil((elapsed+0.001)/60))
     totals, misses, zeros = Counter(), Counter(), Counter()
+    device, batch = Counter(), Counter()
     for b in data.bins:
         pos = b.offset_ns // (step*1_000_000_000)
         totals[pos] += b.frame_count
+        device[pos] += b.device_wait_ns
+        batch[pos] += b.batch_wait_ns
         if aligned:
             misses[pos] += b.failed_frames
             zeros[pos] += b.failed_without_markers
@@ -324,6 +382,8 @@ def timeline_html(data):
         label = f"第 {step*i} 至 {min(elapsed,step*(i+1)):g} 秒 · 输入 {totals[i]} 帧"
         if aligned:
             label += f" · 匹配失败 {misses[i]} 帧 · 其中无标记点 {zeros[i]} 帧"
+        if data.seen:
+            label += f" · 设备同步 {device[i]/MS:.1f} ms · 同步提交批次 {batch[i]/MS:.1f} ms"
         h = 100*totals[i]/ceiling
         err = 100*misses[i]/ceiling
         tick = str(i*step) if i % max(1, math.ceil(len(totals)/9)) == 0 else ""
@@ -339,11 +399,14 @@ def timeline_html(data):
         advice = (f"共 {w.failures} 个匹配失败帧，其中 {sum(zeros.values())} 帧没有识别到标记点。"
                   "下次在转角前减速，让新旧视角里的多个标记点同时入镜。")
     elif not aligned:
-        advice = "日志无法按帧号完整核对匹配结果，图中仅展示激光输入。"
+        advice = (marker_coverage(w) or "无法按帧号完整核对匹配结果。") + "柱形仅展示激光输入。"
     else:
         advice = f"已按帧号核对 {w.failures} 个匹配失败帧。"
     peak = f"{w.peak_points:,}" if w.peak_points >= 0 else "—"
-    heading = "已暂停或结束" if w.complete else "记录不完整"
+    heading = "已暂停或结束" if w.paused_ns is not None else "未检测到暂停"
+    legend = "绿色和橙色合计为输入帧数，橙色标出匹配失败帧。" if aligned else "绿色表示输入帧数。"
+    if data.seen:
+        legend += "选中柱子可查看该段累计的主机同步等待时间。"
     explanation = escape(report(data, with_trace=bool(data.first)))
     return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -364,7 +427,7 @@ output{font-size:14px}details{margin-top:24px}pre{white-space:pre-wrap;overflow-
 <section><div>持续时间（秒）<strong>{elapsed:.3f}</strong></div><div>激光输入帧<strong>{n:,}</strong></div>
 <div>输入帧率<strong>{rate}</strong></div><div>点数峰值<strong>{peak}</strong></div></section>
 <article><h2>激光输入与匹配结果</h2>{advice}
-<p>每柱 {step} 秒，末柱按实际时长统计。绿色和橙色合计为输入帧数，橙色标出匹配失败帧。</p>
+<p>每柱 {step} 秒，末柱按实际时长统计。{legend}</p>
 <div class="chart">{''.join(bars)}</div><output>移动指针、点按或用 Tab 选中柱子查看帧数。</output></article>
 <article>{rows}<details><summary>查看测量数据和统计范围</summary><pre>{explanation}</pre></details>
 <p>时间从首个激光输入帧起算。帧率反映重建输入，无法单独判断模型精度或 GPU 性能。</p></article></main>""" + """

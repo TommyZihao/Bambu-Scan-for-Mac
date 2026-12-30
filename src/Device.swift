@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import IOKit
 
@@ -63,7 +64,7 @@ enum LinkState: String {
     case offline = "设备未上线"
     case unknown = "等待状态更新"
 
-    private static let marker = Data("[DeviceHomeSync] toolbar device status changed:".utf8)
+    fileprivate static let marker = Data("[DeviceHomeSync] toolbar device status changed:".utf8)
     private static let clock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -73,42 +74,15 @@ enum LinkState: String {
         return formatter
     }()
 
-    // Read the tail in reverse, normally stopping after the first 64 KiB.
-    // A fresh mtime alone does not make a previous session's status current.
     static func load(base: URL, since launch: Date?) -> LinkState {
-        guard let launch else { return .idle }
-        let file = base.appendingPathComponent("Logs/wine.log")
-        guard file.path == file.resolvingSymlinksInPath().path,
-              let info = try? file.resourceValues(forKeys:[.isRegularFileKey,.contentModificationDateKey]),
-              info.isRegularFile == true, let modified = info.contentModificationDate, modified >= launch,
-              let handle = try? FileHandle(forReadingFrom:file) else {return .waiting}
-        defer {try? handle.close()}
-        do {
-            var offset = try handle.seekToEnd()
-            let limit: UInt64 = 4 << 20
-            let floor = offset > limit ? offset - limit : 0
-            var fragment = Data()
-            while offset > floor {
-                let count = Int(min(64 << 10, offset - floor))
-                offset -= UInt64(count)
-                try handle.seek(toOffset: offset)
-                guard var data = try handle.read(upToCount: count), data.count == count else { return .unknown }
-                data.append(fragment)
-                // Reassemble a line straddling two reads. Discard unterminated
-                // lines and never accept a partial record at the search limit.
-                let start = offset == 0 ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
-                if let state = record(in: data[start...], since: launch) { return state }
-                fragment = Data(data.prefix(min(start, 4096)))
-            }
-            return .unknown
-        } catch {return .unknown}
+        LinkMonitor().recent(base: base, since: launch)
     }
 
     static func parse(_ data: Data) -> LinkState {
         record(in: data, since: nil) ?? .unknown
     }
 
-    private static func record(in data: Data, since launch: Date?) -> LinkState? {
+    fileprivate static func record(in data: Data, since launch: Date?) -> LinkState? {
         guard let end = data.lastIndex(of: 10),
               let match = data.range(of: marker, options: .backwards, in: data.startIndex..<end) else { return nil }
         if let launch {
@@ -131,5 +105,118 @@ enum LinkState: String {
         case "online=false": return .offline
         default: return .unknown
         }
+    }
+}
+
+/// Cache only a search with no complete status record. Every online/offline
+/// result must come from bytes read this poll, within the original 4 MiB window.
+final class LinkMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private let overlap = 4096
+    private let onRead: ((Int) -> Void)?
+    private var empty: Checkpoint?
+
+    init(onRead: ((Int) -> Void)? = nil) { self.onRead = onRead }
+
+    private struct Checkpoint {
+        let file: URL
+        let launch: Date
+        let info: stat
+        let fingerprint: Int
+        let skips: Int
+    }
+
+    private func continuous(_ old: stat, _ new: stat) -> Bool {
+        guard old.st_dev == new.st_dev, old.st_ino == new.st_ino else { return false }
+        if old.st_size != new.st_size { return new.st_size > old.st_size }
+        // Even if the writer restores mtime, an in-place rewrite changes ctime.
+        return old.st_mtimespec.tv_sec == new.st_mtimespec.tv_sec &&
+            old.st_mtimespec.tv_nsec == new.st_mtimespec.tv_nsec &&
+            old.st_ctimespec.tv_sec == new.st_ctimespec.tv_sec &&
+            old.st_ctimespec.tv_nsec == new.st_ctimespec.tv_nsec
+    }
+
+    private func fingerprint(_ bytes: Data) -> Int {
+        var hasher = Hasher()
+        bytes.withUnsafeBytes { hasher.combine(bytes: $0) }
+        return hasher.finalize()
+    }
+
+    func recent(base: URL, since launch: Date?, force: Bool = false) -> LinkState {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = force ? nil : empty
+        empty = nil
+        guard let launch else { return .idle }
+        let file = base.appendingPathComponent("Logs/wine.log")
+        guard file.path == file.resolvingSymlinksInPath().path else { return .waiting }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return .waiting }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size >= 0 else { return .waiting }
+        let mtime = info.st_mtimespec
+        let modified = Double(mtime.tv_sec) + Double(mtime.tv_nsec) / 1e9
+        guard modified >= launch.timeIntervalSince1970 else { return .waiting }
+
+        var offset = Int(info.st_size)
+        var floor = max(0, offset - (4 << 20))
+        var boundary: Int?
+        // Bound missed records even if a truncate/regrow preserves the exact
+        // overlap. At the normal polling interval recheck about once a minute.
+        if let previous, previous.file == file, previous.launch == launch, previous.skips < 20,
+           continuous(previous.info, info), Int(previous.info.st_size) - overlap > floor {
+            boundary = Int(previous.info.st_size) - overlap
+        }
+        var tail: Int?
+        var skips = 0
+        var fragment = Data()
+        var result: LinkState?
+        while offset > floor {
+            let remaining = offset - (boundary ?? floor)
+            // Keep the entire old anchor in one read, even across a 64 KiB cut.
+            let block = 64 << 10
+            let count = boundary != nil && remaining <= block + overlap ? remaining : min(block, remaining)
+            offset -= count
+            var data = Data(count: count)
+            let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
+            guard n == count else { return .unknown }
+            onRead?(n)
+            if offset + count == info.st_size && count >= overlap {
+                let suffix = data.suffix(overlap)
+                // Re-read at least one newline before any split, unfinished line.
+                if suffix.contains(10) { tail = fingerprint(suffix) }
+            }
+            if offset == boundary {
+                if let previous, fingerprint(data.prefix(overlap)) == previous.fingerprint {
+                    floor = offset
+                    skips = previous.skips + 1
+                }
+                boundary = nil
+            }
+            data.append(fragment)
+            // Reassemble split records, discarding partial lines at the search limit.
+            let start = offset == 0 ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
+            result = LinkState.record(in: data[start...], since: launch)
+            if result != nil { break }
+            // Allow for the timestamp, marker and up to 4096 field bytes. A
+            // damaged, overlong completed record must not expose an older "on".
+            fragment = Data(data.prefix(min(start, 8192)))
+            if start > fragment.count && data[start - 1] == 10 {
+                if data[..<start].range(of: LinkState.marker) != nil { return .unknown }
+                fragment.append(10) // A marker split at the seam still sees an overlong row.
+            }
+        }
+        var current = stat()
+        guard file.path == file.resolvingSymlinksInPath().path,
+              lstat(file.path, &current) == 0, current.st_mode & S_IFMT == S_IFREG,
+              continuous(info, current) else { return .unknown }
+        // Do not publish a status from a file that changed during the read.
+        if let result { return info.st_size == current.st_size ? result : .unknown }
+        if let tail {
+            empty = Checkpoint(file: file, launch: launch, info: info, fingerprint: tail, skips: skips)
+        }
+        return .unknown
     }
 }

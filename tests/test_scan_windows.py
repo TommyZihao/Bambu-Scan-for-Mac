@@ -62,6 +62,8 @@ class ScanWindowsTests(unittest.TestCase):
         first.failure_codes[4] = 1
         self.assertEqual(second.failed_frames, [])
         self.assertEqual(second.failure_codes, {})
+        self.assertEqual((second.matched_markers, second.zero_markers, second.observed_failures),
+                         (-1, -1, -1))
 
     def test_failures_join_frame_ids_not_neighbors_or_event_times(self):
         laser = [frame(10, 8), frame(25, 9), frame(25, 10), frame(40, 11)]
@@ -75,6 +77,40 @@ class ScanWindowsTests(unittest.TestCase):
         self.assertEqual(one.failures, 3)
         self.assertEqual(one.failure_codes, {-13: 2, -9: 1})
         self.assertEqual(one.failed_frames, [(epoch(25), 0), (epoch(25), 1), (epoch(40), 2)])
+        self.assertEqual((one.matched_markers, one.zero_markers, one.observed_failures), (4, 1, 3))
+
+    def test_partial_marker_coverage_does_not_prove_zero_failures(self):
+        laser = [frame(i*20, i) for i in range(14)]
+        match = [marker(i*20+1, i, 4) for i in range(3, 14)]
+        one, = parse_windows([change(300, 7, 8)], laser, match)
+        self.assertEqual((one.matched_markers, one.zero_markers, one.observed_failures), (11, 0, 0))
+        self.assertFalse(one.complete)
+        self.assertEqual(one.failures, -1)
+        self.assertEqual(one.failed_frames, [])
+
+    def test_ambiguous_markers_excluded_even_with_three_identical_rows(self):
+        laser = [frame(10*i, i) for i in range(1, 5)]
+        match = [marker(10, 1, 0), marker(20, 2, 12), marker(21, 2, 0), marker(40, 4, 2),
+                 marker(35, 8, 40), failure(45), failed_id(46, 1)] + [marker(30, 3, 0)]*3
+        one, = parse_windows([change(70, 7, 8)], laser, match)
+        self.assertEqual((one.matched_markers, one.zero_markers, one.observed_failures), (2, 1, 1))
+        self.assertEqual(one.peak_markers, 12)
+        self.assertFalse(one.complete)
+        self.assertEqual(one.failures, -1)
+        self.assertEqual(one.failed_frames, [])
+
+    def test_absent_tracking_and_failure_only_intervals(self):
+        wine = [change(0, 6, 7), change(30, 7, 8), change(40, 8, 7), change(70, 7, 8)]
+        laser = [frame(10, 1), frame(50, 1)]
+        match = [marker(-1, 1), failure(55), failure(56, "bad"), marker(900, 1)]
+        first, second = parse_windows(wine, laser, match)
+        self.assertEqual((first.matched_markers, first.zero_markers, first.observed_failures),
+                         (-1, -1, -1))
+        self.assertEqual((second.matched_markers, second.zero_markers, second.observed_failures),
+                         (0, 0, 2))
+        self.assertEqual(second.failure_codes, {-1: 1})
+        self.assertFalse(first.complete or second.complete)
+        self.assertEqual((first.failures, second.failures), (-1, -1))
 
     def test_failed_frame_metadata_must_be_unambiguous(self):
         laser = [frame(10, 1), frame(25, 2)]
@@ -149,6 +185,8 @@ class ScanWindowsTests(unittest.TestCase):
         self.assertTrue(first.complete and second.complete)
         self.assertEqual((first.failures, first.peak_points, first.peak_markers), (1, 400, 10))
         self.assertEqual((second.failures, second.peak_points, second.peak_markers), (0, 0, 0))
+        self.assertEqual((first.matched_markers, first.zero_markers, first.observed_failures), (1, 0, 1))
+        self.assertEqual((second.matched_markers, second.zero_markers, second.observed_failures), (1, 1, 0))
 
     def test_resets_and_gaps_do_not_reuse_failures_or_stops(self):
         laser = [frame(10, 100), frame(50, 1), frame(1050, 2), frame(2051, 3)]

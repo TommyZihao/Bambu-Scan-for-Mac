@@ -4,7 +4,7 @@
 
 **拓竹 S1 三维扫描仪的 Mac 启动助手**。在 Apple 芯片 Mac 上准备兼容环境、启动 Bambu Scan、查看设备和运行负载，并在本机备份和恢复项目。
 
-[下载 1.1.0 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.1.0/S1-Scan-for-Mac-1.1.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.1.0) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
+[下载 1.1.1 安装包](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.1.1/S1-Scan-for-Mac-1.1.1-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.1.1) · [实测报告](docs/TESTING.md) · [M3 Max 与原生 Metal 对照](docs/GPU.md) · [扫描时间线和单次实测](docs/PROFILE.md)
 
 > 本项目由社区独立维护，与拓竹官方无隶属关系。助手是原生 SwiftUI 应用，扫描功能由用户在本机安装的 **Windows 版 Bambu Scan** 提供，运行依赖 [Zhujingxi 的 macport](https://github.com/Zhujingxi/bambu-scan-macport/tree/v0.1.2)。实验性调度改动来自 [danielkaramyshev 的 PR #26](https://github.com/Zhujingxi/bambu-scan-macport/pull/26)。
 
@@ -49,6 +49,8 @@
 
 每 3 秒在后台刷新。CPU 和常驻内存合计来自可识别的扫描进程，单核按 100% 计，内存合计可能重复计入共享页。整机 GPU 包括其他软件。多实例无法区分时或系统没有提供数据时显示横线。最近一段激光帧的统计与当前系统负载时间范围不同。每百帧匹配失败次数按日志事件折算，无法推算显示帧率、丢帧率或扫描精度。
 
+暂停后如果只核对到部分标记记录，助手会显示能核对的帧数，匹配失败次数保持空白。请用 **备份最近项目** 手动备份，并在 Bambu Scan 中完成和保存项目。此时无需仅为补齐日志重扫。标记或点数日志后续补写时，助手会重新统计。
+
 ## 备份与恢复
 
 **请在 Bambu Scan 点「完成扫描」并保存。** 暂停后能看到点数，仍可能只有原始扫描数据。在测试中，有些暂停副本能打开、显示点数和标记点，但无法直接生成网格。把其他模型导入同一个项目再保存，未完成扫描可能从该副本中消失。请保留原始备份。
@@ -82,6 +84,7 @@
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"
+open "/Applications/S1 扫描助手.app" --args --dashboard  # 本次跳过自动启动
 "$helper" --check
 "$helper" --stats
 ```

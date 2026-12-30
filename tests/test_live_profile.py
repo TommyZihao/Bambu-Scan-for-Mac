@@ -15,6 +15,8 @@ from scan_windows import Window
 
 T = 1_866_111_222_000_000_000
 MS = pr.MS
+LAUNCHED = T - 1000*MS
+PAUSE = b"Scan status changed from 7 to 8\r\n"
 
 
 def window():
@@ -68,6 +70,32 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(data.total("lock_ge_1us_ns"), MS)
         self.assertEqual(data.total("other_ipc_ns"), MS)
 
+    def test_call_percentiles_do_not_count_fragments(self):
+        data = pr.Timeline(window())
+        data.ingest([self.trace])
+        data.add(sample(31, 50*MS, 0, pr.DEVICE))
+        self.assertEqual(list(data.calls[pr.BATCH_WAIT]), [20*MS])
+        self.assertEqual(len(data.calls[pr.DEVICE]), 0)
+        text = pr.report(data)
+        self.assertIn("| 同步提交批次 | 1 | 20.000 | 20.000 |", text)
+        self.assertIn("| 其中设备同步 | 28.000 |", text)
+        self.assertIn("同步提交批次 20.0 ms", pr.timeline_html(data))
+
+    def test_paused_marker_gap_does_not_imply_tracking_success(self):
+        w = window()
+        w.complete, w.failures, w.failed_frames, w.failure_codes = False, -1, [], {}
+        w.matched_markers, w.zero_markers, w.observed_failures = 3, 0, 0
+        data = pr.Timeline(w)
+        text = pr.report(data, False)
+        self.assertIn("3/4 帧有唯一", text)
+        self.assertIn("匹配失败事件数 未知", text)
+        self.assertIn("0 条标记匹配失败消息", text)
+        html = pr.timeline_html(data)
+        self.assertIn("已暂停或结束", html)
+        self.assertIn("其余 1 帧", html)
+        self.assertNotIn("橙色标出", html)
+        self.assertNotIn("设备同步", html)
+
     def test_cap_and_backwards_clock(self):
         for bad in [sample(-1, 0, 1, pr.LAUNCH), sample(2, MS, 1, pr.FULL)]:
             self.write_trace(sample(0, 0, 1, pr.START), bad)
@@ -93,7 +121,7 @@ class LiveTests(unittest.TestCase):
             lp.render(self.root, [window()], T+1, done)
             self.assertEqual(done, set())
             for _ in range(2):
-                lp.render(self.root, [window()], T-1000, done)
+                lp.render(self.root, [window()], LAUNCHED, done)
         folders = list(self.root.glob("scan-*"))
         self.assertEqual(len(folders), 1)
         for name in ("report.md", "timeline.html", "frames.csv"):
@@ -102,6 +130,79 @@ class LiveTests(unittest.TestCase):
             self.assertNotIn(str(self.root), text)
         self.assertIn("按帧号", (folders[0]/"report.md").read_text())
         self.assertIn("输入 4 帧", (folders[0]/"timeline.html").read_text())
+
+    def test_refuse_stale_or_disjoint_records(self):
+        done = set()
+        stale, running, backwards = window(), window(), window()
+        stale.started_ns = LAUNCHED - MS
+        running.paused_ns = None
+        backwards.paused_ns = T
+        lp.render(self.root, [stale, running, backwards], LAUNCHED, done)
+        lp.render(self.root, [window()], T-80*MS, done)  # trace predates launch
+        self.write_trace(sample(-90, 0, 1, pr.START), sample(-40, 0, 0, pr.END))
+        lp.render(self.root, [window()], LAUNCHED, done)
+        another = self.trace.with_name("bridge-2-test.s1trace")
+        another.write_bytes(b"".join(pr.RECORD.pack(*row) for row in (
+            sample(40, 0, 1, pr.START), sample(70, 0, 0, pr.END))))
+        another.chmod(0o600)
+        lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertFalse(done)
+        self.assertEqual([p.name for p in self.root.iterdir()], ["samples"])
+
+    def test_partial_and_pending_trace_reprocessed_without_overwriting(self):
+        done = set()
+        complete = self.trace.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()):
+            for size in (0, 8, pr.RECORD.size, 2*pr.RECORD.size+5, 4*pr.RECORD.size):
+                self.trace.write_bytes(complete[:size])
+                lp.render(self.root, [window()], LAUNCHED, done)
+                self.assertNotIn((T, T+20*MS), done)
+                self.assertFalse(list(self.root.glob("scan-*")))
+            partials = list(self.root.glob("partial-*"))
+            self.assertEqual(len(partials), 2)
+            marker = partials[0]/"report.md"
+            self.assertIn("记录不完整", marker.read_text())
+            marker.write_text("Edited by user")
+            self.trace.write_bytes(complete)
+            lp.render(self.root, [window()], LAUNCHED, done)
+            lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertIn((T, T+20*MS), done)
+        self.assertEqual(marker.read_text(), "Edited by user")
+        final, = self.root.glob("scan-*")
+        self.assertIn("最终报告", (final/"timeline.html").read_text())
+
+    def test_recover_after_short_read_but_surface_permanent_errors(self):
+        done = set()
+        with patch.object(pr.Timeline, "ingest", side_effect=ValueError("Trace changed during read")):
+            lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertFalse(done)
+        self.write_trace(sample(-90, 0, 1, pr.START), sample(-95, 0, 0, pr.LAUNCH))
+        with self.assertRaisesRegex(ValueError, "clock"):
+            lp.render(self.root, [window()], LAUNCHED, done)
+
+    def test_only_partial_report_for_disconnected_or_capped_trace(self):
+        self.write_trace(sample(-90, 0, 1, pr.START), sample(2, 0, 1, pr.LAUNCH),
+                         sample(8, 0, 0, pr.END))
+        another = self.trace.with_name("bridge-2-test.s1trace")
+        another.write_bytes(b"".join(pr.RECORD.pack(*row) for row in (
+            sample(10, 0, 1, pr.START), sample(70, 0, 0, pr.END))))
+        another.chmod(0o600)
+        split = pr.Timeline(window())
+        split.ingest([self.trace, another])
+        self.assertEqual(split.sources, 2)
+        self.assertFalse(split.covers_window)
+        with contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, [window()], LAUNCHED, set())
+            another.unlink()
+            self.write_trace(sample(-90, 0, 1, pr.START), sample(2, 0, 1, pr.LAUNCH),
+                             sample(25, 0, 1, pr.LAUNCH), sample(70, 0, 0, pr.FULL))
+            capped = pr.Timeline(window())
+            capped.ingest([self.trace])
+            self.assertTrue(capped.covers_window)
+            self.assertTrue(capped.pending and capped.truncated)
+            lp.render(self.root, [window()], LAUNCHED, set())
+        self.assertEqual(len(list(self.root.glob("partial-*"))), 2)
+        self.assertFalse(list(self.root.glob("scan-*")))
 
     def test_unknown_is_not_zero(self):
         w = window()
@@ -123,9 +224,92 @@ class LiveTests(unittest.TestCase):
         p.unlink()
         p.write_bytes(b"Scan status changed from 7 to 7\n")
         self.assertFalse(stops.changed())
-        p.write_bytes(b"Scan status changed from 7 to 0\nnew\n")
-        # In-place edits are not new events.
+        p.write_bytes(b"Scan status changed from 7 to 8oops\nnew\n")
         self.assertFalse(stops.changed())
+        # A transition out of scanning can indicate pause or end.
+        p.write_bytes(b"Scan status changed from 7 to 0\nnew\n")
+        self.assertTrue(stops.changed())
+
+    def test_same_inode_truncate_regrow_and_no_spliced_tail(self):
+        p = self.root/"wine.log"
+        stops = lp.Stops(p)
+        p.write_bytes(b"x"*120 + b"Scan status changed from 7 to ")
+        before = p.stat().st_ino
+        self.assertFalse(stops.changed())
+        p.write_bytes(b"8\n" + b"x"*220 + b"\n")
+        self.assertEqual(before, p.stat().st_ino)
+        self.assertFalse(stops.changed())
+        p.write_bytes(PAUSE + b"x"*320 + b"\n")
+        self.assertEqual(before, p.stat().st_ino)
+        self.assertTrue(stops.changed())
+        self.assertFalse(stops.changed())
+        p.write_bytes(PAUSE)
+        self.assertTrue(stops.changed())
+        p.write_bytes(b"Scan status changed from 7 to ")
+        self.assertFalse(stops.changed())
+        p.rename(self.root/"old")
+        p.write_bytes(b"8\n")
+        self.assertFalse(stops.changed())
+
+    def test_skipping_a_large_gap_does_not_complete_a_stale_line(self):
+        p = self.root/"wine.log"
+        stops = lp.Stops(p)
+        p.write_bytes(b"Scan status changed from 7 to ")
+        self.assertFalse(stops.changed())
+        with p.open("ab") as stream:
+            stream.write(b"gap" + b"8\n" + b"x"*((4 << 20)-2))
+        self.assertFalse(stops.changed())
+        with p.open("ab") as stream:
+            stream.write(b"\n" + PAUSE)
+        self.assertTrue(stops.changed())
+
+    def test_watch_delayed_preview_and_final_recheck(self):
+        clock = [0]
+        attempts = []
+        (self.root/"wine").mkdir()
+        (self.root/"Logs").mkdir()
+        # An immediate pause may already be in wine.log at the first poll.
+        (self.root/"Logs/wine.log").write_bytes(PAUSE)
+        complete = self.trace.read_bytes()
+        self.trace.write_bytes(complete[:2*pr.RECORD.size])
+
+        def delay(seconds):
+            clock[0] += seconds
+            if clock[0] > 20:
+                self.fail("Watcher did not terminate")
+            if clock[0] == 3:
+                self.trace.write_bytes(complete[:4*pr.RECORD.size])
+            if clock[0] == 7:
+                folder, = self.root.glob("preview-*")
+                self.assertIn("暂停预览", (folder/"timeline.html").read_text())
+                (folder/"report.md").write_text("Keep this preview")
+                self.trace.write_bytes(complete)
+
+        def windows(base):
+            self.assertEqual(base, self.root)
+            attempts.append(clock[0])
+            w = window()
+            if clock[0] < 3:
+                w.complete = False
+            elif clock[0] < 7:
+                w.peak_points = 87
+            return [w]
+
+        with patch.object(lp, "BASE", self.root), patch.object(lp, "busy", side_effect=lambda: clock[0] < 7), \
+                patch.object(lp, "read_windows", side_effect=windows), \
+                patch.object(lp.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(lp.time, "sleep", side_effect=delay), contextlib.redirect_stdout(io.StringIO()):
+            lp.watch(self.root, LAUNCHED)
+        self.assertGreaterEqual(attempts[0], 1)
+        self.assertGreaterEqual(attempts[-1], 12)
+        self.assertFalse(list(self.root.glob("partial-*")))
+        preview, = self.root.glob("preview-*")
+        self.assertEqual((preview/"report.md").read_text(), "Keep this preview")
+        self.assertIn("点数峰值 87", (preview/"timeline.html").read_text())
+        final, = self.root.glob("scan-*")
+        self.assertIn("点数峰值 304", (final/"report.md").read_text())
+        self.assertIn("最终报告", (final/"timeline.html").read_text())
+        self.assertNotIn("暂停预览", (final/"timeline.html").read_text())
 
     def test_launcher_sets_environment_for_one_session(self):
         def prepare(folder):
