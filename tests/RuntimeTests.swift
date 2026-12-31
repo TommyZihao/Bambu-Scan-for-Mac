@@ -15,10 +15,22 @@ import Foundation
         precondition(Profile.recommended(memory: 32) == .tuned)
         precondition(Profile.recommended(memory: 48) == .tuned)
         let root = URL(fileURLWithPath:"/test space/独立目录")
-        precondition(Runtime.environment(.original,memory:48,path:root).isEmpty)
-        precondition(Runtime.environment(.safe,memory:48,path:root) == ["BAMBUSCAN_ASSUME_RAM_GB":"16"])
-        precondition(Runtime.environment(.safe,memory:8,path:root) == ["BAMBUSCAN_ASSUME_RAM_GB":"8"])
-        precondition(Runtime.environment(.tuned,memory:48,path:root) == [
+        for language in ["zh-Hans-CN", "zh_CN", "zh-Hans", "zh-SG"] {
+            precondition(Runtime.environment(.original,language:language).isEmpty)
+            for profile in [Profile.tuned, .safe] {
+                var env = Runtime.environment(profile,memory:48,path:root,language:language)
+                precondition(env.removeValue(forKey:"LC_CTYPE") == "zh_CN.UTF-8")
+                precondition(env.removeValue(forKey:"LC_ALL") == "")
+                precondition(env == Runtime.environment(profile,memory:48,path:root,language:nil))
+            }
+        }
+        for language in ["zh-TW","zh-Hant-HK","ja-JP","en-US","de-DE",""] {
+            precondition(!Runtime.usesChinesePaths(language))
+        }
+        precondition(Runtime.environment(.original,memory:48,path:root,language:"en-US").isEmpty)
+        precondition(Runtime.environment(.safe,memory:48,path:root,language:"en-US") == ["BAMBUSCAN_ASSUME_RAM_GB":"16"])
+        precondition(Runtime.environment(.safe,memory:8,path:root,language:"en-US") == ["BAMBUSCAN_ASSUME_RAM_GB":"8"])
+        precondition(Runtime.environment(.tuned,memory:48,path:root,language:"en-US") == [
             "BAMBUSCAN_ASSUME_RAM_GB":"16", "BAMBUSCAN_WINE_ROOT":root.path, "S1_PHYSICAL_BUDGET":"1"])
         // Regression against macport 0.1.2's admission formula for a pair of 10 MiB units.
         let unit = 10 * (1 << 20) * 717

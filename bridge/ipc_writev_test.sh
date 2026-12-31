@@ -13,8 +13,9 @@ root = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="build.writev.", dir=root) as scratch:
     work = Path(scratch)
     shutil.copyfile(root / "source/bambuscan_unix_ipc.h", work / "bambuscan_unix_ipc.h")
-    with (root / "ipc-writev.patch").open("rb") as patch:
-        subprocess.run(["patch", "-s", "-p1"], cwd=work, stdin=patch, check=True)
+    for name in ("ipc-writev.patch", "ipc-reply.patch"):
+        with (root / name).open("rb") as patch:
+            subprocess.run(["patch", "-s", "-F", "0", "-p1"], cwd=work, stdin=patch, check=True)
     for arch in dict.fromkeys([platform.machine(), "x86_64"]):
         print("Offline IPC tests:", arch, flush=True)
         subprocess.run(["clang", "-arch", arch, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",

@@ -4,11 +4,17 @@
 
 **拓竹 S1 三维扫描仪的 Mac 启动助手**。在 Apple 芯片 Mac 上准备兼容环境、启动 Bambu Scan、查看设备和运行负载，并在本机备份和恢复项目。
 
-[下载 1.5.1 正式版 DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.1/S1-Scan-for-Mac-1.5.1-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.1) · [安装步骤](#第一次使用) · [无线连接](docs/HOTSPOT.md) · [实测报告](docs/TESTING.md)
+[下载 1.5.2 正式版 DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.2) · [安装步骤](#第一次使用) · [无线连接](docs/HOTSPOT.md) · [实测报告](docs/TESTING.md)
 
 **日常扫描建议用 USB 3 数据线直连 Mac，在「总览」选「均衡优化」启动 Bambu Scan。**
 
-**1.5.1 正式版（构建 16）** 修复了 CUDA 桥接库重复初始化互斥锁的问题。感谢 [Zhujingxi 的 PR #1](https://github.com/TommyZihao/Bambu-Scan-for-Mac/pull/1)。开发者工具也能更快生成多段扫描的离线报告，重试时若发现记录丢失会标明不完整。
+**1.5.2 正式版（构建 19）** 支持查看建模进度，改进简体中文项目名兼容性、蓝光标记点提醒和无线连接记录的读取效率。
+
+- 在「总览」或「连接」查看完成扫描、生成网格、贴图、导出 OBJ 的最近上报值。大项目有时会几分钟没有新进度，达到 100% 后仍需在 Bambu Scan 核对并保存。助手不会自动中止处理。
+- Mac 首选语言为简体中文时，「均衡优化」和「稳健编译」仅为本次启动设置中文路径兼容。请先保存并退出旧窗口，再从助手启动。建议保留默认名称，避免使用表情或生僻字。「原版设置」下建议使用英文和数字。
+- 蓝光扫描近两秒内有至少三帧只识别到一两个标记点时，助手会提示调整角度。无线长日志读取的对照结果见[性能实验](docs/PERFORMANCE-LAB.md#无线状态检查)。
+
+**1.5.1** 修复了 CUDA 桥接库重复初始化互斥锁的问题。感谢 [Zhujingxi 的 PR #1](https://github.com/TommyZihao/Bambu-Scan-for-Mac/pull/1)。开发者工具也能更快生成多段扫描的离线报告，重试时若发现记录丢失会标明不完整。
 
 使用 S1 热点时，助手能核对握手记录，并在机身反复请求启动、电脑仍有新匹配时提醒你检查暂停状态。**热点连接仍属实验性功能**，实测中出现过掉线和机身显示与电脑不同步。
 
@@ -18,9 +24,9 @@
 
 先在 Bambu Scan 完成并保存项目，等备份结束，正常退出 Bambu Scan 和助手。
 
-- **使用 1.4.0 或 1.5.0 正式版**　将新版「S1 扫描助手」拖到“应用程序”，替换同名旧助手。正式版沿用原有偏好，匹配版本的 macport 和 Windows 程序无需重新安装。
+- **使用 1.4.0、1.5.0 或 1.5.1 正式版**　将新版「S1 扫描助手」拖到“应用程序”，替换同名旧助手。正式版沿用原有偏好，匹配版本的 macport 和 Windows 程序无需重新安装。
 - **使用过预览版**　正式版和预览版的偏好设置独立。请在正式版核对启动配置、自动启动和自动备份开关。两个助手共用扫描程序、账号、项目和备份，**请勿同时运行**。
-- **需要回退**　先保存项目并退出两款程序，再下载 [1.5.0 正式版和校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.0)，核对后替换助手。保留项目与备份目录。
+- **需要回退**　先保存项目并退出两款程序，再下载 [1.5.1 正式版和校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.1)，核对后替换助手。保留项目与备份目录。
 
 按住 Option 打开助手，可跳过本次自动启动。只想切回有线时，保存并退出 Bambu Scan，接回 USB 3 数据线，从助手「总览」重新启动即可。
 
@@ -28,10 +34,10 @@
 
 需要 Apple 芯片、macOS 26 或以上、Metal 3 和 [Rosetta 2](https://support.apple.com/zh-cn/102527)。建议预留至少 20 GB 可用空间，处理大项目需要更多。
 
-1. 下载 [DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.1/S1-Scan-for-Mac-1.5.1-arm64.dmg) 和[校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.1/S1-Scan-for-Mac-1.5.1-arm64.dmg.sha256)，放在同一目录。在该目录运行以下命令。看到 `OK` 后，打开 DMG，把 **S1 扫描助手** 拖到“应用程序”，推出磁盘映像后打开助手。
+1. 下载 [DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg) 和[校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg.sha256)，放在同一目录。在该目录运行以下命令。看到 `OK` 后，打开 DMG，把 **S1 扫描助手** 拖到“应用程序”，推出磁盘映像后打开助手。
 
    ```sh
-   shasum -a 256 -c S1-Scan-for-Mac-1.5.1-arm64.dmg.sha256
+   shasum -a 256 -c S1-Scan-for-Mac-1.5.2-arm64.dmg.sha256
    ```
 
 2. 助手和社区兼容层使用本机临时签名，未经 Apple 公证。请先核对来源，确认信任后按 [Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445) 单独允许应用。无需关闭系统安全检查。
@@ -42,6 +48,8 @@
 ### 已有实测覆盖了哪些情况
 
 以下记录来自一台 M3 Max、48 GB 内存的 Mac 和一台 S1。各次试验的安装版本、扫描方式和参数不同。
+
+**1.5.2 验证**　预览 18 在有线红外彩色扫描中完成了中文项目命名、暂停续扫、建网、贴图、导出和重新打开。构建 19 新增的进度显示用实扫日志回放验证。[测试范围](docs/TESTING.md#152-正式版的发布验证)
 
 **1.5.1 版实测**　在一台 M3 Max 上完成 3 段有线和 3 段无线蓝光混合跟踪，6 次暂停均在线确认。无线从平行线切到单线前后出现过连续匹配失败，之后恢复。本版修复两条相邻失败消息乱序导致助手漏显示整段统计的问题。[实测范围与数据](docs/TESTING.md#151-正式版的发布验证)
 
@@ -148,7 +156,7 @@ curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-1
 ./package.sh
 ```
 
-只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.1-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
+只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.2-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"

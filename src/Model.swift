@@ -43,6 +43,7 @@ final class ScanModel: ObservableObject {
     @Published var busy = false
     @Published var message = ""
     @Published var problem: String?
+    @Published private(set) var processing: Processing?
     @Published var live = LiveMetrics.empty
     @Published var reconnect = ReconnectPlan()
     @Published private(set) var wiredID: UInt64?
@@ -143,6 +144,7 @@ final class ScanModel: ObservableObject {
         running = app != nil
         if session != launch {
             resetBackupTrigger()
+            processing = nil
             connection = nil
             stopWiFiObservation()
             watch = InputWatch()
@@ -155,7 +157,7 @@ final class ScanModel: ObservableObject {
         let monitor = self.monitor, links = self.links, backup = ProjectBackup.root(in: Runtime.support)
         let details = wantsConnection || journal.recording
         let sampler = traffic, recording = journal.recording, generation = journalGeneration
-        let observeWireless = dashboardOpen
+        let dashboardVisible = dashboardOpen
         let irMonitor = self.irMonitor
         let verifyIdle = reconnect.isArmed && launch == nil
         polling.async {
@@ -171,7 +173,7 @@ final class ScanModel: ObservableObject {
             let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now,
                 includeWirelessHistory: link == .online && device.description == "未检测到有线 S1") : LinkEvidence()
             let receive: WirelessTraffic.State?
-            if observeWireless && device.description == "未检测到有线 S1" &&
+            if dashboardVisible && device.description == "未检测到有线 S1" &&
                 (recording || (link == .online && evidence.wirelessHandshake)) {
                 receive = sampler.sample().state
             } else {
@@ -186,10 +188,11 @@ final class ScanModel: ObservableObject {
                 infraredStart: ir?.canReuseBlueHistory == true ? ir?.start : nil, infraredMatch: ir?.end)
             let stats = blue.stats
             let currentIR = ir.flatMap { $0.end > (stats?.end ?? "") ? $0 : nil }
-            let sync = observeWireless && (link == .online || link == .unknown)
+            let sync = dashboardVisible && (link == .online || link == .unknown)
                 ? ScreenSync.read(base: Runtime.base, since: observation.since,
                                   infrared: currentIR, now: Date()) : nil
             let speckle = currentIR == nil ? SpeckleStatus.recent(base: Runtime.base) : nil
+            let processing = dashboardVisible ? Processing.read(base: Runtime.base, since: launch, now: Date()) : nil
             let live = LiveMetrics.sample()
             let previous = Runtime.support.appendingPathComponent("BambuScan Backups")
             let current = (try? FileManager.default.contentsOfDirectory(atPath: backup.path)) ?? []
@@ -212,6 +215,7 @@ final class ScanModel: ObservableObject {
                     self.connection = nil
                     self.stopWiFiObservation()
                     self.history = PerformanceHistory()
+                    self.processing = nil
                     self.live = .empty
                     self.refresh(full: full)
                     return
@@ -230,6 +234,7 @@ final class ScanModel: ObservableObject {
                     return
                 }
                 let sampled = Date()
+                if self.processing != processing { self.processing = processing }
                 self.link = link
                 self.waitingForHandshake = self.grace.waiting(now: sampled, session: launch,
                     usbID: device.attachment, online: link == .online)

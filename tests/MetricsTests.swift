@@ -98,6 +98,21 @@ private enum MetricsTests {
     }
 
     private static func run() throws {
+        try test("low marker warnings require repeated distinct observations") { f in
+            try f.write(frame(a, 1) + frame(b, 2) + frame(c, 3), to: f.laser)
+            try f.write(point(c, 120), to: f.wine)
+            let limited = marker(a, 1, 2) + marker(b, 2, 1)
+            try f.write(limited + marker(b, 2, 1), to: f.matches)
+            let partial = try f.stats()
+            try check(partial.trackingWarning == nil, "duplicate or missing marker treated as low")
+            try f.write(limited + marker(c, 3, 2), to: f.matches)
+            let low = try f.stats()
+            try check(low.trackingWarning?.contains("至少 3 个") == true && low.zeroMarkers == 0,
+                      "repeated low observations not distinguished from zero")
+            try f.write(limited + marker(c, 3, 3), to: f.matches)
+            let enough = try f.stats()
+            try check(enough.trackingWarning == nil, "three visible markers treated as low")
+        }
         try test("existing initializer has no assumed marker or pause data") { _ in
             let old = ScanStats(start: a, end: b, frames: 2, seconds: 0.05, fps: 20, markerMax: 1,
                                 failures: -1, pointPeak: 8, complete: false, tailFailures: -1)

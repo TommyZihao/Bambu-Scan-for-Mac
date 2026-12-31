@@ -93,6 +93,38 @@ static void send_stream(void) {
     eof(fd[1]);
 }
 
+static void check_sync_reply(void) {
+    const uint32_t commands[] = {BS_CMD_DEVICE_SYNC, BS_CMD_STREAM_SYNC, BS_CMD_LAUNCH_BATCH};
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; ++i) {
+        for (size_t len = 0; len <= sizeof header; ++len) {
+            int fd[2];
+            pair(fd);
+            BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, fd[0], 41 };
+            BsMsgHeader h = header;
+            h.cmd = commands[i];
+            h.status = BS_ERR_INVALID_ARGUMENT;
+            h.payload_size = 0;
+            CHECK(write(fd[1], &h, len) == (ssize_t)len);
+            CHECK(shutdown(fd[1], SHUT_WR) == 0);
+            plan(NULL, 0);
+            uint32_t status;
+            int rc = bs_ipc_call(&client, h.cmd, NULL, 0, &status, NULL, NULL, NULL);
+            if (len == sizeof h) {
+                CHECK(rc == 0 && status == h.status);
+                CHECK(close(client.fd) == 0);
+            } else {
+                CHECK(rc == -1 && status == BS_ERR_IO && client.fd == -1);
+            }
+            BsMsgHeader request_header;
+            CHECK(bs_ipc_read_exact(fd[1], &request_header, sizeof request_header) == 0);
+            CHECK(request_header.cmd == h.cmd && request_header.request_id == 42);
+            eof(fd[1]);
+            CHECK(pthread_mutex_destroy(&client.lock) == 0);
+        }
+    }
+    puts("PASS sync error propagation, every truncated header length and no replay");
+}
+
 static void check_framing(void) {
     plan(NULL, 0);
     send_stream();
@@ -247,6 +279,7 @@ int main(void) {
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&addr, sizeof addr) == 0);
     CHECK(listen(listener, 2) == 0);
+    check_sync_reply();
     check_framing();
     check_failures();
     check_reconnect();

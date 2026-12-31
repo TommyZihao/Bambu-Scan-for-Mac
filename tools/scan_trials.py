@@ -10,6 +10,8 @@ Only SDK 4/2/0 (blue_cross_marker) uses these two plugin logs. SDK 5/2/0
 last observed point-count increase come directly from wine.log, not frames.
 In a concatenated log, the latest macport 0.1.2 startup starts a new session.
 Observed FPS uses (distinct reconstruction frames - 1) / first-to-last span.
+With --cadence, nearest-rank percentiles and gaps >=50 ms use consecutive
+reconstruction timestamps only. These are log intervals, not display latency.
 Failure messages aren't dropped frames. State 8 alone doesn't prove a pause.
 The offline delay starts at the last reconstruction frame and may include an
 intentional pause. Check offline_during_scan before interpreting that delay.
@@ -34,6 +36,7 @@ FIELDS = (
     "tracking_failures", "marker_peak", "point_peak", "last_to_exit_ms",
     "offline_during_scan", "last_to_offline_ms", "last_point_growth_to_offline_ms", "coverage",
 )
+CADENCE = ("p50_gap_ms", "p95_gap_ms", "p99_gap_ms", "gaps_ge_50ms")
 _CLOCK = re.compile(r"^(?:\[\d+\] )?\[(2[0-9]{3}-\d\d-\d\d \d\d:\d\d:\d\d)\.(\d{3})\]")
 _STATUS = re.compile(r"Scan status changed from (\d{1,3}) to (\d{1,3})$")
 _CALLBACK = re.compile(r"Async scan pause finished: error_code=(-?\d+), scan_status=(\d{1,3}), "
@@ -273,7 +276,11 @@ def _summary(n, trial, frames, tracking, next_start, session_start):
     span = times[-1] - times[0]
     row.update(frames=len(times), frame_span_ms=span)
     if len(times) > 1:
-        row["max_gap_ms"] = max(b - a for a, b in zip(times, times[1:]))
+        gaps = sorted(b - a for a, b in zip(times, times[1:]))
+        row["max_gap_ms"] = gaps[-1]
+        for p in (50, 95, 99):
+            row[f"p{p}_gap_ms"] = gaps[(p * len(gaps) - 1) // 100]
+        row["gaps_ge_50ms"] = sum(g >= 50 for g in gaps)
         if span:
             row["observed_fps"] = f"{(len(times) - 1) * 1000 / span:.3f}"
     if trial.end is not None:
@@ -360,11 +367,12 @@ def read_trials(wine, laser=None, match=None, *, session=None):
     return parse_trials(_lines(wine), plugin(laser), plugin(match), session_start=floor)
 
 
-def write_csv(rows, output):
-    writer = csv.DictWriter(output, fieldnames=FIELDS, lineterminator="\n")
+def write_csv(rows, output, *, cadence=False):
+    fields = FIELDS + CADENCE if cadence else FIELDS
+    writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
     for row in rows:
-        writer.writerow({key: int(v) if isinstance(v, bool) else v for key, v in row.items()})
+        writer.writerow({key: int(v) if isinstance(v, bool) else v for key, v in row.items() if key in fields})
 
 
 class _Parser(argparse.ArgumentParser):
@@ -379,6 +387,7 @@ def main(argv=None):
     sources.add_argument("--session", type=Path, help="One plugin log directory")
     sources.add_argument("--laser", type=Path, help="Reconstruction log, used with --match")
     cli.add_argument("--match", type=Path, help="Matching log from the same directory")
+    cli.add_argument("--cadence", action="store_true", help="Append inter-frame gap statistics")
     args = cli.parse_args(argv)
     if (args.laser is None) != (args.match is None):
         cli.error("pair")
@@ -387,7 +396,7 @@ def main(argv=None):
     except (OSError, ValueError, OverflowError):
         print("Log input unavailable, changed, malformed or from different sessions.", file=sys.stderr)
         return 2
-    write_csv(rows, sys.stdout)
+    write_csv(rows, sys.stdout, cadence=args.cadence)
     return 0 if rows else 1
 
 

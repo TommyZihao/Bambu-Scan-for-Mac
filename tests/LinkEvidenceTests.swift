@@ -175,6 +175,23 @@ import Foundation
             let expected = read(large + overwrite)
             precondition(!expected.wirelessHandshake && historical(large + overwrite) == expected)
         }
+        // The two progress markers must be ordered together, including across
+        // minute boundaries. No older handshake may mask a bad final row.
+        func row(_ text: String, _ time: String) -> String {
+            text.replacingOccurrences(of: stamp, with: "2025-01-11 " + time)
+        }
+        let limit = when.addingTimeInterval(60)
+        let almost = row(battery, "12:00:59.999")
+        let next = row(progress, "12:01:00.015")
+        precondition(historical(large + battery + almost + next, now: limit) == wifi)
+        for bad in [almost + progress, next + almost, row(battery,"12:00:60.000"),
+                    row(progress,"12:01:00.016"), row(battery,"12:00:00.016") + battery,
+                    row(battery,"12:00:58.001") + row(battery,"12:00:57.002")] {
+            precondition(historical(large + bad, now: limit) == empty)
+        }
+        precondition(historical(large + battery + row(battery,"12:00:00.016")) == empty)
+        precondition(historical(padding + wireless + ok + toolbar + battery) == wifi)
+        precondition(historical(padding + wireless + ok + toolbar + offline).connected == false)
         let appended = try concurrentAppend(battery, source: large)
         let changing = try concurrentAppend(battery, repeatWrite: true, source: large)
         let disconnected = try concurrentAppend(offline, source: large)

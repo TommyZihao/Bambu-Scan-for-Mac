@@ -61,6 +61,9 @@ struct Dashboard: View {
         if model.screenSync != nil {
             return "在电脑上暂停后，等按钮变为「继续扫描」，再决定续扫或保存。"
         }
+        if model.processing != nil, model.link == .unknown || model.link == .waiting {
+            return "设备状态待确认。请先核对处理进度，等项目保存后再尝试重连。"
+        }
         if model.link == .unknown, model.onlineAtPause {
             return "最近一次暂停成功时设备在线。当前连接状态还待确认，请在 Bambu Scan 核对并保存项目。"
         }
@@ -148,6 +151,22 @@ struct Dashboard: View {
             }
             ScrollView {
                 VStack(alignment:.leading, spacing:12) {
+                    if let task = model.processing, page == "总览" || page == "连接" {
+                        Panel {
+                            HStack {
+                                Label(task.stage, systemImage: "clock").font(.headline)
+                                Spacer()
+                                if let percent = task.percent {
+                                    Text("最近上报 \(percent)%").monospacedDigit().foregroundStyle(mint)
+                                }
+                            }
+                            if let percent = task.percent {
+                                ProgressView(value: Double(percent), total: 100).tint(mint)
+                            }
+                            Text(task.note).font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     switch page {
                     case "连接":
                         connectionPage
@@ -274,6 +293,11 @@ struct Dashboard: View {
         }.labelsHidden().pickerStyle(.segmented).controlSize(.large).disabled(model.busy || model.reconnect.isArmed)
         Text(choice == -1 && profile == .original ? "自动检查未通过。请到「体检」核对版本，再手动选择配置。" : (choice == -1 ? "自动选择「\(profile.label)」 · " : "") + profile.summary)
             .foregroundStyle(.secondary).font(.callout).lineLimit(2)
+        if Runtime.usesChinesePaths(Locale.preferredLanguages.first) {
+            Text(profile == .original ? "原版设置下请用英文和数字命名项目，避免红外扫描时路径读取失败。" :
+                "启动时启用简体中文路径兼容。项目名建议保留默认值，避免表情和生僻字。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         HStack {
             VStack(alignment:.leading,spacing:4) {
                 Text(linkAdvice)

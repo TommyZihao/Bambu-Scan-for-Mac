@@ -57,6 +57,21 @@ def offline(ms):
 
 
 class TrialTests(unittest.TestCase):
+    def test_frame_spacing_is_opt_in(self):
+        wine = [mode(), state(100, 6, 7), state(5000, 7, 8)]
+        stamps = [150 + 15 * i for i in range(20)] + [485]
+        laser = [frame(t, i) for i, t in enumerate(stamps)]
+        row, = parse_trials(wine, laser + [laser[-1]])
+        self.assertEqual((row['p50_gap_ms'], row['p95_gap_ms'], row['p99_gap_ms'],
+                          row['gaps_ge_50ms']), (15, 15, 50, 1))
+        normal, extra = io.StringIO(), io.StringIO()
+        write_csv([row], normal)
+        write_csv([row], extra, cadence=True)
+        self.assertNotIn('p99_gap_ms', normal.getvalue())
+        self.assertIn('p99_gap_ms', extra.getvalue())
+        one, = parse_trials(wine, laser[:1])
+        self.assertNotIn('p99_gap_ms', one)
+
     def test_multiple_pauses_and_reused_ids(self):
         wine = [mode(), line(50, "Calling SDK to set frame rate: 60"), state(100, 6, 7),
                 callback(110, 7), state(120, 7, 7), point(130, 20), point(800, 120),

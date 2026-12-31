@@ -45,6 +45,8 @@ swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,ScanMonitor}.swift t
 build/test-monitor
 swiftc -swift-version 5 -O -warnings-as-errors src/LiveMetrics.swift tests/LiveMetricsTests.swift -o build/test-live
 build/test-live
+swiftc -swift-version 5 -O -warnings-as-errors src/Processing.swift tests/ProcessingTests.swift -o build/test-processing
+build/test-processing
 swiftc -swift-version 5 -O -warnings-as-errors src/ProjectBackup.swift tests/ProjectBackupTests.swift -o build/test-backup
 build/test-backup
 swiftc -swift-version 5 -O -warnings-as-errors src/{LiveMetrics,PerformanceHistory}.swift tests/PerformanceHistoryTests.swift -o build/test-performance
@@ -94,3 +96,6 @@ python3 -B scripts/test_release.py
 python3 -B tests/test_scan_windows.py
 python3 -B tests/test_live_profile.py
 python3 -B tests/test_scan_trials.py
+python3 -B tests/test_model_trials.py
+python3 -B tests/test_texture_lab.py
+python3 -B tests/test_hybrid_trials.py

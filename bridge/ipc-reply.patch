@@ -1,0 +1,18 @@
+--- a/bambuscan_unix_ipc.h
++++ b/bambuscan_unix_ipc.h
+@@ -248,7 +248,13 @@
+ 
+     BsMsgHeader resp_hdr;
+     memset(&resp_hdr, 0, sizeof(resp_hdr));
+-    if (bs_ipc_read_full_with_fd(c->fd, &resp_hdr, sizeof(resp_hdr), out_fd) != 0 ||
+-        resp_hdr.magic != BAMBUSCAN_PROTOCOL_MAGIC) {
++    /* Synchronization replies do not carry shared memory descriptors.
++     * Keep every wait, request and status check, but avoid ancillary data
++     * processing on those high frequency round trips. */
++    int plain = !out_fd && (cmd == BS_CMD_DEVICE_SYNC || cmd == BS_CMD_STREAM_SYNC ||
++                            cmd == BS_CMD_LAUNCH_BATCH);
++    int rc = plain ? bs_ipc_read_exact(c->fd, &resp_hdr, sizeof(resp_hdr)) :
++                     bs_ipc_read_full_with_fd(c->fd, &resp_hdr, sizeof(resp_hdr), out_fd);
++    if (rc != 0 || resp_hdr.magic != BAMBUSCAN_PROTOCOL_MAGIC) {
+         if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
+         close(c->fd);

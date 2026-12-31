@@ -217,10 +217,26 @@ enum Runtime {
             throw HelperFailure("独立运行目录已变化或不可用，未覆盖已有文件。")
         }
     }
-    static func environment(_ profile:Profile,memory:Int = ram,path:URL = root) -> [String:String] {
+    // Wine 11 derives the Windows ANSI code page from LC_CTYPE at startup.
+    // A terminal may pass LC_ALL=C.UTF-8, which overrides LC_CTYPE and
+    // gives the speckle SDK CP1252 even on a Simplified Chinese Mac.
+    static func usesChinesePaths(_ language: String?) -> Bool {
+        guard let language else { return false }
+        let locale = Locale.Language(identifier: language)
+        return locale.languageCode?.identifier == "zh" && locale.script?.identifier == "Hans"
+    }
+
+    static func environment(_ profile:Profile,memory:Int = ram,path:URL = root,
+                            language: String? = Locale.preferredLanguages.first) -> [String:String] {
         var e = [String:String]()
         // v0.1.2 uses this solely to set the compile budget to a third of this amount.
         if profile != .original {e["BAMBUSCAN_ASSUME_RAM_GB"] = String(max(1,min(memory,16)))}
+        if profile != .original && usesChinesePaths(language) {
+            // Only the child launcher inherits this. Keep numeric and time
+            // categories independent, and never rewrite an existing prefix.
+            e["LC_ALL"] = ""
+            e["LC_CTYPE"] = "zh_CN.UTF-8"
+        }
         if profile == .tuned {
             e["BAMBUSCAN_WINE_ROOT"] = path.path
             e["S1_PHYSICAL_BUDGET"] = "1"

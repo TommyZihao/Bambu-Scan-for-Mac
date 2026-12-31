@@ -220,6 +220,9 @@ struct ScanStats: Sendable {
                 currentPause == true && (previousTransition ?? first) <= first &&
                 (disconnected || (transitionAt ?? Int.max) <= last + 5_000)
             let interrupted = !resumedWithoutFrames && (stopped || paused) && disconnected
+            // Marker-only logs report -3 for fewer than three visible markers.
+            // Count distinct aligned frames, never missing or duplicate records.
+            var recentLow = 0
             var recentFirst = last, recentFrames = 0, recentZero = 0, zero = 0, aligned = 0
             for frame in ids.values {
                 let count = frame.markers
@@ -230,6 +233,7 @@ struct ScanStats: Sendable {
                     recentFirst = min(recentFirst, stamp.milliseconds)
                     recentFrames += 1
                     if count == 0 { recentZero += 1 }
+                    if count == 1 || count == 2 { recentLow += 1 }
                 }
                 observe?(.frame(offsetMS: stamp.milliseconds - first, markers: count))
             }
@@ -238,7 +242,9 @@ struct ScanStats: Sendable {
             let rate = recentFrames >= 3 && span >= 500 ? Double(recentFrames - 1) * 1000 / Double(span) : nil
             let warning: String?
             if recentZero > 0 {
-                warning = "近 2 秒有 \(recentZero) 帧未识别到标记点。请减速，让多个标记点同时入镜。"
+                warning = "近 2 秒有 \(recentZero) 帧未识别到标记点。请减速，让至少 3 个标记点同时入镜。"
+            } else if recentLow >= 3 {
+                warning = "近 2 秒有 \(recentLow) 帧只识别到 1 至 2 个标记点。请调整角度，让至少 3 个标记点同时入镜。"
             } else if recentFailures > 0 {
                 warning = "近 2 秒有 \(recentFailures) 条匹配失败消息。若跟踪丢失，请回到已扫位置。"
             } else {

@@ -1,6 +1,7 @@
 # Adapted from bambu-scan-macport 45c2818 (MIT, see bridge/LICENSE).
 """Offline tests for the one-session diagnostic tool. No hardware or app access."""
 import contextlib
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -561,20 +562,66 @@ class LiveTests(unittest.TestCase):
     def test_launcher_sets_environment_for_one_session(self):
         def prepare(folder):
             (folder/"samples").mkdir()
-            return Path("/Applications/Fixture.app")
-        with patch.object(lp, "LIVE", self.root), patch.object(lp, "busy", return_value=False), \
-                patch.object(lp, "prepare", side_effect=prepare), patch.object(lp.sp, "run") as run, \
-                patch.object(lp, "watch") as watch, patch.object(lp.sys, "argv", ["tool", "--start"]), \
-                contextlib.redirect_stdout(io.StringIO()):
-            lp.main()
-        folder, began = watch.call_args.args
-        self.assertEqual(int((folder/"started").read_text()), began)
-        command = run.call_args.args[0]
-        self.assertEqual(command[0], "/usr/bin/open")
-        self.assertIn(f"BAMBUSCAN_WINE_ROOT={folder/'wine'}", command)
-        self.assertIn(f"S1_BRIDGE_TRACE_DIR={folder/'samples'}", command)
-        self.assertIn("BAMBUSCAN_ASSUME_RAM_GB=16", command)
-        self.assertNotIn("-n", command)
+            return Path("/Applications/Fixture.app"), tuned
+        for tuned in (False, True):
+            for chinese in (False, True):
+                with patch.object(lp, "LIVE", self.root), patch.object(lp, "busy", return_value=False), \
+                        patch.object(lp, "prepare", side_effect=prepare), patch.object(lp.sp, "run") as run, \
+                        patch.object(lp, "chinese_paths", return_value=chinese), \
+                        patch.object(lp, "watch") as watch, patch.object(lp.sys, "argv", ["tool", "--start"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    lp.main()
+                folder, began = watch.call_args.args
+                self.assertEqual(int((folder/"started").read_text()), began)
+                self.assertEqual((folder/"configuration.txt").read_text().splitlines(),
+                                 [f"tuned_usb_memory={int(tuned)}", f"chinese_paths={int(chinese)}"])
+                command = run.call_args.args[0]
+                self.assertEqual(command[0], "/usr/bin/open")
+                self.assertIn(f"BAMBUSCAN_WINE_ROOT={folder/'wine'}", command)
+                self.assertIn(f"S1_BRIDGE_TRACE_DIR={folder/'samples'}", command)
+                self.assertIn("BAMBUSCAN_ASSUME_RAM_GB=16", command)
+                self.assertEqual("S1_PHYSICAL_BUDGET=1" in command, tuned)
+                self.assertEqual("LC_CTYPE=zh_CN.UTF-8" in command, chinese)
+                self.assertEqual("LC_ALL=" in command, chinese)
+                self.assertNotIn("-n", command)
+
+    def test_preferred_language_only(self):
+        for tag in ("zh-Hans-CN", "zh_CN", "zh-SG", "zh-Hant-TW", "ja", "en", ""):
+            with patch.object(lp.sp, "check_output", side_effect=[b"languages", tag.encode()]):
+                self.assertEqual(lp.chinese_paths(), tag in ("zh-Hans-CN", "zh_CN", "zh-SG"))
+        with patch.object(lp.sp, "check_output", side_effect=OSError):
+            self.assertFalse(lp.chinese_paths())
+
+    def test_pinned_usb_and_memory_staged_as_pair(self):
+        cache, dest = self.root/"cached"/"wine", self.root/"runtime"
+        def paths(root):
+            return [root/lp.BRIDGE_PATH.with_name(name) for name in lp.EXTRAS]
+        pins = {name: (hashlib.sha256(b"base").hexdigest(), hashlib.sha256(name.encode()).hexdigest())
+                for name in lp.EXTRAS}
+        with patch.object(lp, "TUNED", cache), patch.object(lp, "EXTRAS", pins), \
+                patch.object(lp.sp, "run") as check:
+            self.assertFalse(lp.stage_extras(dest))
+            for folder in (cache, dest):
+                paths(folder)[0].parent.mkdir(parents=True)
+            for path in paths(dest):
+                path.write_bytes(b"base")
+            a, b = paths(cache)
+            a.write_bytes(a.name.encode())
+            for state in ("missing", "wrong", "linked"):
+                if state == "wrong":
+                    b.write_bytes(b"wrong")
+                elif state == "linked":
+                    b.unlink()
+                    b.symlink_to(a)
+                with self.assertRaises(RuntimeError):
+                    lp.stage_extras(dest)
+                self.assertEqual([p.read_bytes() for p in paths(dest)], [b"base", b"base"])
+            b.unlink()
+            b.write_bytes(b.name.encode())
+            self.assertTrue(lp.stage_extras(dest))
+            self.assertEqual(check.call_count, 2)
+            for p in paths(dest):
+                self.assertEqual(p.read_bytes(), p.name.encode())
 
     def test_running_guard(self):
         with patch.object(lp.sp, "check_output", return_value=f"{os.getuid()} 123 C:\\BambuScan\\Bambu Scan.exe\n"):

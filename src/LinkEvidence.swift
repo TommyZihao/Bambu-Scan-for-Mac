@@ -29,12 +29,29 @@ struct LinkEvidence: Equatable, Sendable {
     private static func snapshot(_ fd: Int32, file: URL, before: stat, since: Date, now: Date,
                                  history: Bool, retry: Bool, afterRead: (() -> Void)?) -> LinkEvidence {
         var after = stat()
-        let count = min(Int(before.st_size), (history ? 12 : 4) << 20)
-        let offset = before.st_size - off_t(count)
+        let size = Int(before.st_size), count = min(size, 4 << 20)
         var data = Data(count: count)
-        let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, offset) }
+        var offset = size - count
+        guard data.withUnsafeMutableBytes({ pread(fd, $0.baseAddress, count, off_t(offset)) }) == count else {
+            return Self()
+        }
+        // A historical handshake can only qualify with a current toolbar row,
+        // a complete tail and no newer type-9 discovery inside that tail.
+        // Keep the first partial row for reassembly across the 4 MiB boundary.
+        if history, offset > 0, data.last == 10, let lf = data.firstIndex(of: 10),
+           let live = data.range(of: toolbar, options: .backwards, in: (lf + 1)..<count),
+           data.range(of: typeNine, in: (lf + 1)..<live.lowerBound) == nil {
+            let extra = min(offset, 8 << 20)
+            offset -= extra
+            var full = Data(count: extra + count)
+            guard full.withUnsafeMutableBytes({ pread(fd, $0.baseAddress, extra, off_t(offset)) }) == extra else {
+                return Self()
+            }
+            full.replaceSubrange(extra..., with: data)
+            data = full
+        }
         afterRead?()
-        guard n == count, file.path == file.resolvingSymlinksInPath().path,
+        guard file.path == file.resolvingSymlinksInPath().path,
               lstat(file.path, &after) == 0, after.st_mode & S_IFMT == S_IFREG,
               before.st_dev == after.st_dev, before.st_ino == after.st_ino else { return Self() }
         // A battery or point-count line may land during the read. Re-read
@@ -47,7 +64,7 @@ struct LinkEvidence: Equatable, Sendable {
         }
         guard before.st_size == after.st_size, before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
               before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return Self() }
-        let boundary = max(0, count - (4 << 20))
+        let boundary = data.count - count
         var tail = data[boundary...]
         if offset > 0 || boundary > 0 {
             guard let first = tail.firstIndex(of: 10) else { return Self() }
@@ -128,25 +145,47 @@ struct LinkEvidence: Equatable, Sendable {
         return evidence
     }
 
+    private static let progressLine = try! NSRegularExpression(pattern: infoHeader +
+        #"KernelDevice\.cpp:(OnDeivceStatus:[0-9]+\] [^\r\n]*(status: [^\r\n]+|business connected[^\r\n]*)|LogDeviceBattery:[0-9]+\] [^\r\n]+)\r?\z"#)
+    private static let progressError = try! NSRegularExpression(pattern: #"(?i)fail|error|offline|disconnect|timeout"#)
+
     private static func onlyProgress(_ bytes: Data, after stamp: Date, now: Date) -> Bool {
-        // Complete status updates continue during scans. Never confuse them
-        // with another discovery, a failed report or an interrupted transition.
-        for marker in [transition, telemetry] {
-            var index = bytes.startIndex, latest = stamp
-            while let found = bytes.range(of: marker, in: index..<bytes.endIndex) {
-                guard let start = rowStart(bytes, before: found.lowerBound),
-                      let end = bytes[found.upperBound...].prefix(1024).firstIndex(of: 10),
-                      let line = String(data: bytes[start..<end], encoding: .utf8),
-                      line.range(of: infoHeader + #"KernelDevice\.cpp:(OnDeivceStatus:[0-9]+\] [^\r\n]*(status: [^\r\n]+|business connected[^\r\n]*)|LogDeviceBattery:[0-9]+\] [^\r\n]+)\r?\z"#,
-                                 options: .regularExpression) != nil,
-                      line.range(of: #"(?i)fail|error|offline|disconnect|timeout"#, options: .regularExpression) == nil,
-                      let time = clock.date(from: String(line.dropFirst().prefix(23))),
-                      time >= latest, time <= now else { return false }
-                latest = time
-                index = found.upperBound
-            }
+        // Consume the two event types in file order. Searching each stream from
+        // its own cursor avoids rescanning to the end when one type is rare.
+        var status = bytes.range(of: transition), battery = bytes.range(of: telemetry)
+        var latest = stamp
+        var pending: String?
+        func validate(_ token: String) -> Bool {
+            guard let date = clock.date(from: token), date >= latest, date <= now else { return false }
+            latest = date
+            return true
         }
-        return true
+        while var found = status ?? battery {
+            if let battery, battery.lowerBound < found.lowerBound { found = battery }
+            guard let start = rowStart(bytes, before: found.lowerBound),
+                  let end = bytes[found.upperBound...].prefix(1024).firstIndex(of: 10),
+                  let line = String(data: bytes[start..<end], encoding: .utf8) else { return false }
+            let range = NSRange(location: 0, length: line.utf16.count)
+            guard progressLine.firstMatch(in: line, range: range) != nil,
+                  progressError.firstMatch(in: line, range: range) == nil else { return false }
+
+            // ISO field widths and ASCII digits are guaranteed by progressLine.
+            // Within one local minute validate ordering directly, then check
+            // both endpoints with the original calendar and time bounds.
+            let token = String(line.dropFirst().prefix(23))
+            guard let tens = token.utf8.dropFirst(17).first, tens <= UInt8(ascii: "5") else { return false }
+            if let previous = pending, token.utf8.prefix(16).elementsEqual(previous.utf8.prefix(16)) {
+                guard token >= previous else { return false }
+            } else {
+                if let previous = pending, !validate(previous) { return false }
+                guard validate(token) else { return false }
+            }
+            pending = token
+            let rest = found.upperBound..<bytes.endIndex
+            if found == status { status = bytes.range(of: transition, in: rest) }
+            else { battery = bytes.range(of: telemetry, in: rest) }
+        }
+        return pending.map(validate) ?? true
     }
 
     private static func parse(_ bytes: Data, since: Date, now: Date) -> Self {

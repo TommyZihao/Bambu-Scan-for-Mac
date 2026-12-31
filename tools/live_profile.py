@@ -22,9 +22,23 @@ WINDOWS = "99b983298a85a84d74a65d975ebfaf810dc5be1b6ab7a29f7007c69b4b72c8c1"
 BRIDGE_PATH = Path("lib/wine/x86_64-unix/cudart64_12.so")
 LIVE = ROOT / "build"
 
+# Pin the two verified non-CUDA components from 1.5.1 build 16. Never run a
+# loader or a program from a user-writable cache. The base remains macport.
+TUNED_HASHES = (
+    "0719c3ea11f383d572097a7998a0ca32f9bc5c0fb7b4bca0f4a450c237eb0025",
+    "451b008e7cd480b03b1d109c61dba25b7bc5368c604d3952ff1db250f66d52a7",
+    "344a51cacea78fe6cb0b58c01213710e79f1513511c2fb9256afd41dcc475e2a",
+)
+CACHE_KEY = hashlib.sha256("/".join(TUNED_HASHES).encode()).hexdigest()[:20]
+TUNED = BASE.parent / "S1ScanHelper" / ("macport-0.1.2-" + CACHE_KEY) / "wine"
+EXTRAS = {
+    "wineusb.so": ("e0413e7a2453604fe26a22f7f700e14b3f0ac0aab3d0b70f0115500cd941cfa8", TUNED_HASHES[1]),
+    "ntdll.so": ("bedc9d0fd1182ed5cc302cef3fae4c943aa2f88602263d60faa7c5356c747d59", TUNED_HASHES[2]),
+}
+
 
 def check_digest(path, expected):
-    if path.resolve() != path or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+    if path.resolve() != path or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
         raise RuntimeError(f"文件版本或路径与测试配置不符，已停止。{path.name}")
 
 
@@ -45,6 +59,38 @@ def _scan_processes():
 
 def busy():
     return bool(_scan_processes())
+
+
+def stage_extras(runtime):
+    """Only stage a complete pinned pair into a disposable, unlaunched copy."""
+    if not os.path.lexists(TUNED.parent):
+        return False
+    # Check both inputs before replacing either. Any error aborts preparation.
+    for name, (stock, tuned) in EXTRAS.items():
+        relative = BRIDGE_PATH.with_name(name)
+        check_digest(runtime / relative, stock)
+        check_digest(TUNED / relative, tuned)
+    for name, (_, tuned) in EXTRAS.items():
+        relative = BRIDGE_PATH.with_name(name)
+        target = runtime / relative
+        target.unlink()
+        shutil.copy2(TUNED / relative, target)
+        check_digest(target, tuned)
+        sp.run(["/usr/bin/codesign", "--verify", "--strict", target], check=True)
+    return True
+
+
+def chinese_paths():
+    # Use the Mac's first preferred language, not Terminal's LC_ALL.
+    try:
+        languages = sp.check_output(["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+                                    stderr=sp.DEVNULL, timeout=3)
+        first = sp.check_output(["/usr/bin/plutil", "-extract", "0", "raw", "-o", "-", "-"],
+                                input=languages, stderr=sp.DEVNULL, timeout=3).decode().strip()
+    except (OSError, sp.SubprocessError, UnicodeError):
+        return False
+    parts = first.lower().replace("_", "-").split("-")
+    return parts[0] == "zh" and (len(parts) == 1 or parts[1] in ("cn", "sg", "hans"))
 
 
 def prepare(session):
@@ -75,8 +121,11 @@ def prepare(session):
         sp.run(["/usr/bin/codesign", "--verify", "--strict", target], check=True)
         if not os.access(runtime/"bin/wine", os.X_OK):
             raise RuntimeError("独立 Wine 副本不完整。")
+        tuned = stage_extras(runtime)
     (session/"samples").mkdir(mode=0o700)
-    return app
+    print("计时副本已校验均衡版 USB 与内存组件。" if tuned else
+          "未找到匹配的均衡版组件，计时副本沿用 macport 的 USB 与内存组件。")
+    return app, tuned
 
 
 def render(session, windows, launched, done):
@@ -315,7 +364,7 @@ def main():
     session = Path(tempfile.mkdtemp(prefix="s1-session-", dir=LIVE))
     opened = False
     try:
-        app = prepare(session)
+        app, tuned = prepare(session)
         if args.prepare:
             print("独立副本、校验值、签名、GPU 计算和计数对照均通过。未启动 Bambu Scan。")
             return
@@ -323,12 +372,21 @@ def main():
             raise RuntimeError("Bambu Scan 已启动，未开启第二个实例。")
         print("本次直接启动 Bambu Scan，无需在 S1 扫描助手中再次启动。", flush=True)
         print("本次记录保存在", session, flush=True)
+        chinese = chinese_paths()
+        extra = []
+        if tuned:
+            extra += ["--env", "S1_PHYSICAL_BUDGET=1"]
+        if chinese:
+            extra += ["--env", "LC_ALL=", "--env", "LC_CTYPE=zh_CN.UTF-8"]
+        print("优先保留默认项目名，避免表情和生僻字。" if chinese else "建议使用英文和数字命名项目。")
+        (session/"configuration.txt").write_text(
+            f"tuned_usb_memory={int(tuned)}\nchinese_paths={int(chinese)}\n", encoding="ascii")
         launched = time.time_ns()
         (session/"started").write_text(str(launched))
         opened = True
         sp.run(["/usr/bin/open", "--env", "BAMBUSCAN_ASSUME_RAM_GB=16",
                 "--env", f"BAMBUSCAN_WINE_ROOT={session/'wine'}",
-                "--env", f"S1_BRIDGE_TRACE_DIR={session/'samples'}", app], check=True)
+                "--env", f"S1_BRIDGE_TRACE_DIR={session/'samples'}", *extra, app], check=True)
         print("正在等待计时组件加载。请保持终端开启，保存后正常退出 Bambu Scan 即可结束。", flush=True)
         watch(session, launched)
     finally:

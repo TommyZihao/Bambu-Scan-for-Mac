@@ -22,10 +22,13 @@ REQUIREMENT = 'identifier "io.github.bambus1.macport" and cdhash H"b00f5644dc292
 PATCHES = {
     "fair": [],
     "writev": ["ipc-writev"],
+    "reply": ["ipc-reply"],
+    "duplex": ["ipc-writev", "ipc-reply"],
     "dense": ["contiguous"],
     "both": ["ipc-writev", "contiguous"],
     "cold": [],
     "narrow": ["contiguous", "narrow"],
+    "narrow_writev": ["ipc-writev", "contiguous", "narrow"],
 }
 REFERENCE = ["fair", "arm", "cold", "arm_cold", "metal"]
 
@@ -184,7 +187,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=6, choices=range(1, 21))
     parser.add_argument("--samples", type=int, default=40)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--variants", nargs="+", choices=list(PATCHES), default=list(PATCHES))
+    mode.add_argument("--variants", nargs="+", choices=list(PATCHES),
+                      default=[name for name in PATCHES if name != "narrow_writev"])
     mode.add_argument("--reference", action="store_true",
                       help="Compare x86 and arm64 clients with a direct Metal reference.")
     mode.add_argument("--verify-counters", action="store_true",
