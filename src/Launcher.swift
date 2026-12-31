@@ -40,9 +40,10 @@ enum Launcher {
     /// Maintenance commands deliberately never download or install applications.
     @MainActor static func commandLine() {
         let args = CommandLine.arguments
-        guard args.count == 2, ["--check","--connection","--infrared","--ir-cadence","--matching","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original","--launch-wireless"].contains(args[1]) else {return}
+        guard args.count == 2, ["--check","--connection","--compatibility","--infrared","--ir-cadence","--matching","--prepare","--stats","--diagnose","--quality","--speckle","--launch-tuned","--launch-safe","--launch-original","--launch-wireless"].contains(args[1]) else {return}
         do {
-            if args[1] == "--connection" {
+            if args[1] == "--connection" || args[1] == "--compatibility" {
+                let env = args[1] == "--compatibility" ? Diagnostics.environment(mac:S1Install.findMac()) : nil
                 let launch = Runtime.startTime(of: Runtime.activeApp)
                 let device = Device.inspect()
                 let now = Date()
@@ -54,7 +55,11 @@ enum Launcher {
                 guard launch == Runtime.startTime(of: Runtime.activeApp), device.attachment == Device.inspect().attachment else {
                     throw HelperFailure("会话或设备正在变化，请稍后再试。")
                 }
-                print(ConnectionSnapshot(device:device.description, link:observation.state, evidence:facts, hints:hints).summary)
+                let snapshot = ConnectionSnapshot(device:device.description, link:observation.state, evidence:facts, hints:hints)
+                if let env {
+                    print(Compatibility(snapshot:snapshot, clientOK:env.exe == .verified,
+                                        portOK:env.mac == .verified && env.original).summary)
+                } else { print(snapshot.summary) }
                 exit(0)
             }
             if ["--infrared", "--ir-cadence", "--matching"].contains(args[1]) {

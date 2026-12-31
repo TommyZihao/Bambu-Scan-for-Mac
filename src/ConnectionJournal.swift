@@ -66,6 +66,9 @@ struct ConnectionSnapshot: Equatable {
         // A kernel handshake by itself never proves the toolbar is online.
         if link != .online || facts.connected != true {
             facts.firmware = nil
+            facts.firmwareVersion = nil
+            facts.belowMinimum = nil
+            facts.recognizedS1 = false
             facts.license = nil
             facts.blocked = nil
             facts.wirelessHandshake = false
@@ -96,7 +99,7 @@ struct ConnectionSnapshot: Equatable {
         return "暂无握手记录"
     }
     var needsAttention: Bool {
-        evidence.firmware == false || evidence.license == false || evidence.blocked == true
+        evidence.belowMinimum == true || evidence.firmware == false || evidence.license == false || evidence.blocked == true
     }
     var checks: String {
         func label(_ value: Bool?) -> String {
@@ -104,7 +107,8 @@ struct ConnectionSnapshot: Equatable {
             return value ? "通过" : "未通过"
         }
         let blocked = evidence.blocked == true ? " · 设备受限" : ""
-        return "固件" + label(evidence.firmware) + " · 许可" + label(evidence.license) + blocked
+        let fw = evidence.belowMinimum == true ? "低于最低要求" : label(evidence.firmware)
+        return "固件" + fw + " · 许可" + label(evidence.license) + blocked
     }
     var summary: String {
         let linkFields = [usb.rawValue, link.rawValue, search, handshake, "失败记录 \(evidence.failedAttempts)", checks]

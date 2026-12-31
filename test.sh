@@ -67,6 +67,8 @@ swiftc -swift-version 5 -O -warnings-as-errors src/LinkEvidence.swift tests/Link
 build/test-link-evidence
 swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,WirelessTraffic,ConnectionJournal}.swift tests/ConnectionJournalTests.swift -o build/test-journal
 build/test-journal
+swiftc -swift-version 5 -O -warnings-as-errors src/{Metrics,Device,Runtime,Install,Diagnostics,LinkEvidence,WirelessTraffic,ConnectionJournal,Compatibility,ClientShelf}.swift tests/CompatibilityTests.swift -o build/test-compatibility
+build/test-compatibility
 swiftc -swift-version 5 -O -warnings-as-errors src/WiFiActivity.swift tests/WiFiActivityTests.swift -o build/test-wifi-activity
 build/test-wifi-activity
 swiftc -swift-version 5 -O -warnings-as-errors src/WirelessTraffic.swift tests/WirelessTrafficTests.swift -o build/test-wireless-traffic

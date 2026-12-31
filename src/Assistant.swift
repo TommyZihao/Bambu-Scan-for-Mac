@@ -37,6 +37,7 @@ struct Dashboard: View {
     @State private var page = "总览"
     @State private var copied = false
     @State private var replaceRecording = false
+    @State private var selectedClient: ClientShelf.Entry?
     @State private var confirmRepair = false
     private var profile: Profile { Profile(rawValue:choice) ?? model.automaticProfile }
     private var linkLabel: String {
@@ -106,7 +107,7 @@ struct Dashboard: View {
             HStack(spacing:12) {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
-                    Text("S1 扫描助手").font(.system(size:23,weight:.bold))
+                    Text("S1 扫描助手 · 候选 20").font(.system(size:23,weight:.bold))
                     Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                         .font(.callout).foregroundStyle(.secondary)
                 }
@@ -124,7 +125,7 @@ struct Dashboard: View {
                     .disabled(model.busy || model.checking).help("刷新当前页面")
             }
             Picker("功能",selection:$page) {
-                ForEach(["总览", "连接", "扫描质量", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
+                ForEach(["总览", "连接", "扫描质量", "版本", "体检", "备份与恢复"], id:\.self) { Text($0).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
             if model.running, let sync = model.screenSync {
                 Label(sync.message, systemImage:"exclamationmark.triangle.fill")
@@ -151,6 +152,10 @@ struct Dashboard: View {
             }
             ScrollView {
                 VStack(alignment:.leading, spacing:12) {
+                    if page == "版本" || (model.running && (page == "总览" || page == "连接") &&
+                        (model.link == .online || model.connection?.needsAttention == true)) {
+                        compatibilityPanel
+                    }
                     if let task = model.processing, page == "总览" || page == "连接" {
                         Panel {
                             HStack {
@@ -172,6 +177,8 @@ struct Dashboard: View {
                         connectionPage
                     case "扫描质量":
                         qualityPage
+                    case "版本":
+                        clientPanel
                     case "体检":
                         diagnosticPage
                     case "备份与恢复":
@@ -217,6 +224,7 @@ struct Dashboard: View {
         .onChange(of: page) { _, _ in
             model.selectConnection(page == "连接")
             model.selectQuality(page == "扫描质量")
+            if page == "版本" { model.refresh() }
             if page == "体检" { copied = false; model.inspect() }
         }
         .onChange(of: autoBackup) { _, _ in model.resetBackupTrigger() }
@@ -224,6 +232,13 @@ struct Dashboard: View {
         .alert("请检查运行环境",isPresented:Binding(get:{model.problem != nil},set:{if !$0 {model.problem=nil}})) {
             Button("好") {model.problem=nil}
         } message: {Text(model.problem ?? "")}
+        .alert("切换本地客户端？",isPresented:Binding(get:{selectedClient != nil},set:{if !$0 {selectedClient = nil}}),
+               presenting:selectedClient) { entry in
+            Button("取消",role:.cancel) { selectedClient = nil }
+            Button("切换") { selectedClient = nil; model.manageClient(entry) }
+        } message: { entry in
+            Text("将校验并启用 \(entry.version) 的本地副本，当前程序目录会保留。所有助手共用此客户端。请先另行备份项目，切换不会回退项目格式、设备固件或设置。")
+        }
         .alert("重新准备兼容组件？",isPresented:$confirmRepair) {
             Button("取消",role:.cancel) {}
             Button("继续") { copied = false; model.inspect(repair:true) }
@@ -342,6 +357,56 @@ struct Dashboard: View {
             Text("CPU 每核计 100%，共享内存可能重复计入。" + (model.showingInfrared ? "曲线统计近期成功匹配消息，暂停或无新记录时留空。" : "输入按近 2 秒激光帧估算，暂停或无新数据时留空。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private var compatibilityPanel: some View {
+        let result = model.compatibility
+        let known = result.state == .known
+        let pending = result.state == .pending
+        return Panel {
+            HStack {
+                Label(result.state.rawValue, systemImage: known ? "checkmark.seal" :
+                        (pending ? "clock" : "exclamationmark.triangle"))
+                    .foregroundStyle(known ? mint : (pending ? Color.secondary : .orange)).font(.headline)
+                Spacer()
+                if page == "版本" {
+                    Button("重新核对") { model.refresh() }.disabled(model.busy)
+                } else { Button("查看版本") { page = "版本" } }
+            }
+            Text(result.summary.components(separatedBy:"\n")[0]).font(.callout).monospacedDigit()
+            Text(result.advice).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
+    @ViewBuilder private var clientPanel: some View {
+        Panel {
+            Label("有线实测记录",systemImage:"cable.connector").font(.headline)
+            Text("固件 \(Compatibility.testedFirmware) · Bambu Scan \(Compatibility.clientVersion) · macport \(Compatibility.portVersion)")
+                .monospacedDigit()
+            Text("此前测试使用 M3 Max 和 USB 3 直连。其他固件请先短扫验证。助手不会写入设备固件。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+        Panel {
+            HStack {
+                Label("本地客户端版本库",systemImage:"archivebox").font(.headline)
+                Spacer()
+                Button("保存当前副本") { model.manageClient(nil) }.disabled(!model.clientOK)
+            }
+            Text("仅保存客户端程序目录，约 1.5 GB。当前仅接受 01.00.00.50。不同副本共用项目和设置，不能替代项目备份。操作前请退出 Bambu Scan。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            ForEach(model.clients) { entry in
+                HStack {
+                    Text("Bambu Scan \(entry.version)").monospacedDigit()
+                    Text(String(entry.seal.prefix(10))).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("校验并切换") { selectedClient = entry }
+                }
+            }
+            if !model.clientNote.isEmpty { Text(model.clientNote).font(.callout).foregroundStyle(mint) }
+            if !model.clients.isEmpty {
+                Button("在访达中显示") { NSWorkspace.shared.open(ClientShelf.local.root) }
+            }
+        }.disabled(model.running || model.busy || model.backingUp || model.checking || model.reconnect.isArmed)
     }
 
     @ViewBuilder private var connectionPage: some View {

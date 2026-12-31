@@ -314,7 +314,7 @@ enum Diagnostics {
         Runtime.real(file, type: S_IFREG) && (try? Runtime.checksum(file)) == digest
     }
 
-    private static func environment(mac: URL?) -> Environment {
+    static func environment(mac: URL?) -> Environment {
         #if arch(arm64)
         let arm = true
         #else

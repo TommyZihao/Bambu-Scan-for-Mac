@@ -58,6 +58,29 @@ final class ScanModel: ObservableObject {
     @Published var checking = false
     @Published var diagnosticNote = ""
     @Published var automaticProfile = Profile.recommended(memory: Runtime.ram)
+    @Published private(set) var clientOK = false
+    @Published private(set) var portOK = false
+    @Published private(set) var clients = [ClientShelf.Entry]()
+    @Published private(set) var clientNote = ""
+    var compatibility: Compatibility {
+        Compatibility(snapshot:connection, clientOK:clientOK, portOK:portOK)
+    }
+    func manageClient(_ target: ClientShelf.Entry?) {
+        guard !busy, !checking, !backingUp, !running, !reconnect.isArmed else { return }
+        busy = true
+        message = "正在逐项校验客户端文件…"
+        clientNote = ""
+        inspections.async {
+            do {
+                let result = try ClientShelf.local.perform(select:target, idle:Diagnostics.idle)
+                DispatchQueue.main.async {
+                    self.clients = ClientShelf.local.list()
+                    self.clientNote = result
+                    self.finish()
+                }
+            } catch { DispatchQueue.main.async { self.finish(error) } }
+        }
+    }
     private var wantsQuality = false
     private var qualityStamp = ""
     private let inspections = DispatchQueue(label: "S1.Inspections", qos: .utility)
@@ -161,15 +184,15 @@ final class ScanModel: ObservableObject {
         let irMonitor = self.irMonitor
         let verifyIdle = reconnect.isArmed && launch == nil
         polling.async {
-            let mac = full ? S1Install.findMac() : nil
-            let rosetta = full && Runtime.rosetta
-            let recommended = full ? Diagnostics.recommended(mac: mac) : nil
+            let mac = force ? S1Install.findMac() : nil
+            let env = force ? Diagnostics.environment(mac:mac) : nil
+            let clients = force ? ClientShelf.local.list() : []
             let device = Device.inspect()
             let now = Date()
             let observation = links.observationWithPause(base: Runtime.base, since: launch, usbID: device.attachment, now: now, force: force)
             let link = observation.state
             // Keep the header consistent across tabs when the toolbar is online without USB.
-            let needEvidence = details || (link == .online && device.attachment == nil)
+            let needEvidence = details || (link == .online && (dashboardVisible || device.attachment == nil))
             let evidence = needEvidence ? LinkEvidence.read(base: Runtime.base, since: observation.since, now: now,
                 includeWirelessHistory: link == .online && device.description == "未检测到有线 S1") : LinkEvidence()
             let receive: WirelessTraffic.State?
@@ -203,10 +226,13 @@ final class ScanModel: ObservableObject {
             DispatchQueue.main.async {
                 self.refreshing = false
                 guard !self.busy else { return }
-                if let recommended {
+                if let env {
                     self.mac = mac
-                    self.rosetta = rosetta
-                    self.automaticProfile = recommended
+                    self.rosetta = env.rosetta
+                    self.automaticProfile = env.profile
+                    self.clientOK = env.exe == .verified
+                    self.portOK = env.mac == .verified && env.original
+                    self.clients = clients
                 }
                 let active = Runtime.activeApp
                 self.running = active != nil
@@ -309,7 +335,7 @@ final class ScanModel: ObservableObject {
                     }
                     if !self.reconnect.isArmed { self.armedProfile = nil }
                 }
-                if let target = launchAuto ? recommended : launchAfterCheck,
+                if let target = launchAuto ? env?.profile : launchAfterCheck,
                    self.rosetta, !self.setup, !self.running {
                     self.launch(launchAuto ? nil : target)
                 }

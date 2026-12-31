@@ -10,6 +10,9 @@ struct LinkEvidence: Equatable, Sendable {
     var connected: Bool?
     var discovered: Bool = false
     var wirelessHandshake: Bool = false
+    var firmwareVersion: String?
+    var belowMinimum: Bool?
+    var recognizedS1: Bool = false
 
     static func read(base: URL, since: Date?, now: Date = Date(),
                      includeWirelessHistory: Bool = false,
@@ -130,7 +133,7 @@ struct LinkEvidence: Equatable, Sendable {
         let fields = body.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard fields.filter({ $0.hasPrefix("online") }) == ["online=true"] else { return nil }
         let evidence = parse(data[start..<rowStart], since: since, now: stamp)
-        guard evidence.wirelessHandshake, evidence.firmware == true, evidence.license == true,
+        guard evidence.wirelessHandshake, evidence.firmware == true, evidence.belowMinimum != true, evidence.license == true,
               evidence.blocked == false, evidence.failedAttempts == 0 else { return nil }
 
         // A fresh handshake would need a fresh discovery. Ambiguous or partial
@@ -240,14 +243,17 @@ struct LinkEvidence: Equatable, Sendable {
             }
             let success = row == "LogDeviceOnline:105]"
             guard success ? header.contains("] [info] [") : row == "LogDeviceOnlineFailed:111]",
-                  let values = fields(bytes[(end + 1)...]), values["connected"] == success else {
+                  let report = fields(bytes[(end + 1)...]), report.flags["connected"] == success else {
                 result = Self(failedAttempts: retries)
                 continue
             }
             if success {
+                let values = report.flags
                 result = Self(firmware: values["firmware_valid"], license: values["license_valid"],
                               blocked: values["blocked"], failedAttempts: retries,
-                              connected: true, discovered: true, wirelessHandshake: wireless)
+                              connected: true, discovered: true, wirelessHandshake: wireless,
+                              firmwareVersion: report.version, belowMinimum: report.below,
+                              recognizedS1: report.s1)
             } else {
                 // An unsuccessful connection often reports default false values for these checks.
                 result = Self(failedAttempts: retries + 1, connected: false, discovered: result.discovered)
@@ -256,7 +262,16 @@ struct LinkEvidence: Equatable, Sendable {
         return result
     }
 
-    private static func fields(_ bytes: Data) -> [String: Bool]? {
+    private struct Report {
+        let flags: [String: Bool]
+        var version: String?
+        var below: Bool?
+        var s1: Bool
+    }
+
+    private static func fields(_ bytes: Data) -> Report? {
+        var version: String?, below: Bool?, s1 = false
+        var seen = Set<String>()
         var values = [String: Bool]()
         var cursor = bytes.startIndex
         for _ in 0..<32 {
@@ -266,7 +281,9 @@ struct LinkEvidence: Equatable, Sendable {
             cursor = end + 1
             if line.last == 13 { line = line.dropLast() }
             guard let row = String(data: line, encoding: .utf8) else { return nil }
-            if row == separator { return values.count == 4 ? values : nil }
+            if row == separator {
+                return values.count == 4 ? Report(flags: values, version: version, below: below, s1: s1) : nil
+            }
             // The native logger draws a six-line box banner before the fields.
             if values.isEmpty && !row.isEmpty && row.unicodeScalars.allSatisfy({
                 $0.value == 32 || (0x2500...0x259F).contains($0.value)
@@ -274,7 +291,20 @@ struct LinkEvidence: Equatable, Sendable {
             guard row.hasPrefix(">>> "), let equals = row.firstIndex(of: "=") else { return nil }
             let name = String(row[..<equals].dropFirst(4))
             switch name {
-            case "reason", "device_model", "firmware_version", "firmware_below_minimum", "current_status":
+            case "device_model", "firmware_version", "firmware_below_minimum":
+                guard seen.insert(name).inserted else { return nil }
+                let value = String(row[row.index(after: equals)...])
+                if name == "firmware_version" {
+                    if value.range(of: #"^[0-9]{2}(\.[0-9]{2}){3}\z"#, options: .regularExpression) != nil {
+                        version = value
+                    }
+                } else if name == "device_model" {
+                    s1 = ["Bambu Lite", "Bambu Lab S1", "S1"].contains(value)
+                } else {
+                    guard let flag = Bool(value) else { return nil }
+                    below = flag
+                }
+            case "reason", "current_status":
                 continue
             case "connected", "firmware_valid", "license_valid", "blocked":
                 guard values[name] == nil, let value = Bool(String(row[row.index(after: equals)...])) else { return nil }
