@@ -45,8 +45,32 @@ static const char ptx[] =
     "  st.global.f32 [%rd3], %f4;\n  st.global.f32 [%rd3+4], %f5;\n"
     "  st.global.f32 [%rd3+8], %f6;\n  ret;\n}\n";
 
+// A module with 63 decoys and one real target, registered last. A dispatch to
+// any decoy subtracts rather than adds in Z and fails the output comparison.
+static char *registry_source(void) {
+    const char *entry = strstr(ptx, ".visible .entry");
+    size_t prefix = (size_t)(entry - ptx), span = strlen(entry);
+    char *text = calloc(1, prefix + 64*span + 1);
+    if (!text) exit(1);
+    memcpy(text, ptx, prefix);
+    for (unsigned i=0; i<64; ++i) {
+        char *body = text + prefix + i*span;
+        memcpy(body, entry, span);
+        if (i == 63) break;
+        char name[32];
+        int n = snprintf(name, sizeof(name), "decoy_%07u", i);
+        if (n != 13) exit(1);
+        memcpy(strstr(body, "rotate_points"), name, n);
+        memcpy(strstr(body, "add.f32 %f6"), "sub", 3);
+    }
+    return text;
+}
+
 static void setup(void) {
-    const uint64_t padded = (sizeof(ptx) + 7) & ~7ULL, total = 88 + padded;
+    char *multi = getenv("S1_PROBE_REGISTRY") ? registry_source() : NULL;
+    const char *source = multi ? multi : ptx;
+    size_t size = strlen(source) + 1;
+    const uint64_t padded = (size + 7) & ~7ULL, total = 88 + padded;
     unsigned char *blob = calloc(1, 16 + total);
     if (!blob) exit(1);
     uint32_t magic = 0xba55ed50, sm = 89, header = 88, version = 0x00080004;
@@ -58,10 +82,20 @@ static void setup(void) {
     memcpy(entry, &one, 2); memcpy(entry+2, &fmt, 2);
     memcpy(entry+4, &header, 4); memcpy(entry+8, &padded, 8);
     memcpy(entry+24, &version, 4); memcpy(entry+28, &sm, 4);
-    memcpy(entry+40, &flags, 8); memcpy(entry+88, ptx, sizeof(ptx));
+    memcpy(entry+40, &flags, 8); memcpy(entry+88, source, size);
     CudartRegisterFatbinArgs mod = {.fat_cubin_ptr = (uintptr_t)blob};
     CHECK(REGISTER_FATBIN, mod);
     free(blob);
+    if (multi) {
+        free(multi);
+        for (unsigned i=0; i<63; ++i) {
+            char name[32];
+            snprintf(name, sizeof(name), "decoy_%07u", i);
+            CudartRegisterFuncArgs other = {.fatbin_handle=mod.fatbin_handle,
+                .host_fun=16*(i+1), .device_name_ptr=(uintptr_t)name};
+            CHECK(REGISTER_FUNC, other);
+        }
+    }
     CudartRegisterFuncArgs reg = {.fatbin_handle = mod.fatbin_handle, .host_fun = 1,
                                    .device_name_ptr = (uintptr_t)"rotate_points"};
     CHECK(REGISTER_FUNC, reg);

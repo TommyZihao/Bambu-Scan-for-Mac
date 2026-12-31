@@ -30,3 +30,15 @@ python3 "$REPO/tools/texture_lab/control.py" --next --visibility 16
 ```
 
 每轮结束后核对 test.log 和 work/omp.tsv 的线程号、请求时间、传入值、下一次恢复请求和贴图成功消息。进度上报与线程请求可能相差几毫秒。跳过漏改、多改、进度错位的轮次。计算各阶段耗时使用 [建模计时工具](../../docs/PERFORMANCE-LAB.md)。这些进度值不能直接用于其他版本或生产调度。
+
+## 单线程并行区实验
+
+[solo.patch](solo.patch) 针对 Wine 11.0 的 `dlls/vcomp/main.c`，沿用该文件的 LGPL-2.1-or-later 许可，见 [Wine 许可](../../bridge/memory/COPYING.LIB)。仅单成员团队和团队外的线程使用私有任务结构，动态循环初始化和领取分块时跳过全局锁。多成员团队仍使用原来的锁。没有改变分块大小和次序要求，也没有改变 macport 的 vcomp140 转发器。
+
+按 [Wine 构建脚本](../../bridge/memory/build.sh) 中的源包摘要、工具链和 configure 选项准备独立目录。在解压后的 Wine 11.0 源码根目录用 `patch -F 0 -p1 < /绝对路径/solo.patch`，在配置目录调用 `gmake dlls/vcomp/x86_64-windows/vcomp.dll`。在**临时副本**中替换 `lib/wine/x86_64-windows/vcomp.dll`，分别对原始和实验运行目录执行以下命令。
+
+```sh
+./tests/vcomp_probe.sh /临时副本/wine
+```
+
+测试使用独立的临时 Wine 前缀。先核对递减、非整除尾块、零步长、单元素、引导式调度、并行嵌套、无屏障切换及索引覆盖，再计时 8 个线程各发起 4 次内层循环，每次领取 65,536 个单元素块。结果只反映调度开销。整项目复测没有稳定收益，未将补丁加入应用构建。

@@ -12,8 +12,9 @@ cleanup() {
 from pathlib import Path
 import sys
 work = Path(sys.argv[1])
-for filename in ['cudart64_12_unix.c', 'cudart64_12.so','cudart64_12_unix.c.rej']:
-    (work / filename).unlink(missing_ok=True)
+for filename in ['cudart64_12.so', 'cudart64_12_unix.c', 'hint.c', 'indexed.c']:
+    for suffix in ("", ".rej", ".orig"):
+        (work / (filename + suffix)).unlink(missing_ok=True)
 work.rmdir()
 PYEND
 }
@@ -34,7 +35,10 @@ build_library() {
     shasum -a 256 "$2"
 }
 if [[ $# == 0 ]]; then
-    build_library "$WORK/cudart64_12_unix.c" ./cudart64_12.so
+    patch -s -F 0 -p1 -o "$WORK/hint.c" "$WORK/cudart64_12_unix.c" <kernel-hint.patch
+    patch -s -F 0 -p1 -o "$WORK/indexed.c" "$WORK/hint.c" <ptx-index.patch
+    [[ "$(git hash-object "$WORK/indexed.c")" == '755bd010bce3ecc832e047ea9c94f96d3a7c8807' ]] || { echo "Unexpected indexed source" >&2; exit 1; }
+    build_library "$WORK/indexed.c" ./cudart64_12.so
 else
     build_library source/cudart64_12_unix.c "$2/original.so"
     build_library "$WORK/cudart64_12_unix.c" "$2/fair.so"

@@ -1,0 +1,32 @@
+--- a/dlls/vcomp/main.c
++++ b/dlls/vcomp/main.c
+@@ -1326,5 +1326,7 @@
+         }
+ 
+-        EnterCriticalSection(&vcomp_section);
++        /* Single-worker teams have a private task, including nested serialized forks.
++         * Independent teams should not contend on the global scheduler lock. */
++        if (num_threads > 1) EnterCriticalSection(&vcomp_section);
+         thread_data->dynamic++;
+         thread_data->dynamic_type = type;
+@@ -1338,5 +1340,5 @@
+             task_data->dynamic_chunksize    = chunksize;
+         }
+-        LeaveCriticalSection(&vcomp_section);
++        if (num_threads > 1) LeaveCriticalSection(&vcomp_section);
+     }
+ }
+@@ -1362,5 +1364,5 @@
+     {
+         unsigned int iterations = 0;
+-        EnterCriticalSection(&vcomp_section);
++        if (num_threads > 1) EnterCriticalSection(&vcomp_section);
+         if (thread_data->dynamic == task_data->dynamic &&
+             task_data->dynamic_iterations != 0)
+@@ -1379,5 +1381,5 @@
+                 *end = task_data->dynamic_last;
+         }
+-        LeaveCriticalSection(&vcomp_section);
++        if (num_threads > 1) LeaveCriticalSection(&vcomp_section);
+         return iterations != 0;
+     }

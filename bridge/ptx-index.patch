@@ -1,0 +1,49 @@
+--- a/cudart64_12_unix.c
++++ b/cudart64_12_unix.c
+@@ -543,10 +543,29 @@
+ }
+ 
+-static void parse_kernel_params_from_ptx(const char *ptx, KernelRec *k) {
++/* Reuse the entry positions while registering one module. These pointers
++ * only borrow best_ptx. Preserve source order, duplicate names and the
++ * original parser's exact token checks. Fall back on incomplete indexes. */
++static const char **index_ptx_entries(const char *ptx, size_t count) {
++    if (!ptx || count < 3 || count > 4096) return NULL;
++    const char **entries = calloc(count + 1, sizeof(*entries));
++    if (!entries) return NULL;
++    size_t used = 0;
++    for (const char *p = ptx; (p = strstr(p, ".entry")) != NULL; p += 6) {
++        if (used == count) {
++            free(entries);
++            return NULL;
++        }
++        entries[used++] = p;
++    }
++    return entries;
++}
++
++static void parse_kernel_params_from_ptx(const char *ptx, KernelRec *k, const char *const *entries) {
+     if (!ptx || !k->name) return;
+     /* Find .entry <name>( */
+     const char *p = ptx;
+     size_t nlen = strlen(k->name);
+-    while ((p = strstr(p, ".entry")) != NULL) {
++    size_t pos = 0;
++    while ((p = entries ? entries[pos++] : strstr(p, ".entry")) != NULL) {
+         const char *q = p + 6;
+         if (!isspace((unsigned char)*q)) { p += 6; continue; }
+@@ -1069,4 +1088,5 @@
+     }
+ 
++    const char **entries = index_ptx_entries(best_ptx, mod->kernel_count);
+     size_t roff = sizeof(BsRegisterModuleResp);
+     const uint8_t *rb = (const uint8_t *)resp_raw;
+@@ -1089,6 +1109,7 @@
+         kr->name[ki.name_len] = '\0';
+         roff += align_up_u32(ki.name_len, 8);
+-        parse_kernel_params_from_ptx(best_ptx, kr);
++        parse_kernel_params_from_ptx(best_ptx, kr, entries);
+     }
++    free(entries);
+     free(best_ptx);
+     free(resp_raw);

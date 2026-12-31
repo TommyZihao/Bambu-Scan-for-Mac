@@ -21,6 +21,7 @@ BRIDGE = ROOT / "bridge"
 REQUIREMENT = 'identifier "io.github.bambus1.macport" and cdhash H"b00f5644dc2923478e3a74626fb71ab8fbcc88f3"'
 PATCHES = {
     "fair": [],
+    "indexed": ["kernel-hint", "ptx-index"],
     "writev": ["ipc-writev"],
     "reply": ["ipc-reply"],
     "duplex": ["ipc-writev", "ipc-reply"],
@@ -82,7 +83,7 @@ def build(folder, variants, counters=False):
     return result
 
 
-def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None, *, sustained=False):
+def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None, *, sustained=False, registry=False):
     # Start a fresh process per variant/run. The only persistent shader cache
     # for this experiment is in the private temporary directory.
     sock = folder/"engine.sock"
@@ -92,6 +93,8 @@ def run_probe(engine, folder, variant, bridge, samples, reference, stderr=None, 
         ("BAMBUSCAN_", "DYLD_", "PTHREAD_MUTEX_", "S1_", "MTL_"))}
     if variant == "metal":
         return sp.check_output([bridge, str(samples)], cwd=folder, env=env, text=True, timeout=180)
+    if registry:
+        env["S1_PROBE_REGISTRY"] = "1"
     if reference:
         env["S1_REFERENCE"] = "1"
     if sustained:
@@ -188,7 +191,7 @@ def main():
     parser.add_argument("--samples", type=int, default=40)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--variants", nargs="+", choices=list(PATCHES),
-                      default=[name for name in PATCHES if name != "narrow_writev"])
+                      default=[name for name in PATCHES if name not in ("narrow_writev", "indexed")])
     mode.add_argument("--reference", action="store_true",
                       help="Compare x86 and arm64 clients with a direct Metal reference.")
     mode.add_argument("--verify-counters", action="store_true",
@@ -197,8 +200,13 @@ def main():
                       help="Check the timing build against the unmodified fair baseline.")
     mode.add_argument("--sustained", action="store_true",
                       help="Compare GPU keep-warm on and off under continuous queued work.")
+    mode.add_argument("--registry", nargs="?", const="standard", choices=["standard", "sustained"],
+                      help="Compare fair and indexed with 64 real Metal kernels, target registered last.")
     args = parser.parse_args()
-    if args.sustained:
+    if args.registry:
+        args.variants = ["fair", "indexed"]
+        args.sustained = args.registry == "sustained"
+    elif args.sustained:
         args.variants = ["fair", "cold"]
     if args.profile:
         args.variants = ["fair", "profile"]
@@ -229,7 +237,7 @@ def main():
             for name in names:
                 print(r+1, name, flush=True)
                 output = run_probe(engine, folder, name, binaries[name], args.samples, args.reference,
-                                   sustained=args.sustained)
+                                   sustained=args.sustained, registry=args.registry)
                 rows = parse_rows(output, args.samples, args.reference, sustained=args.sustained)
                 if name == "profile":
                     from profile_report import verify_control

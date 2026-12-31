@@ -93,6 +93,8 @@ build/test-paused
 ./bridge/usb/trace/test.sh
 python3 -B scripts/test_release.py
 ./bridge/bench.sh
+./bridge/kernel_hint_test.sh > build/kernel-hint.csv
+echo "PASS PTX layouts, kernel selection and batched launches"
 ./bridge/contiguous-test.sh
 ./bridge/ipc_writev_test.sh
 python3 -B tests/test_scan_windows.py

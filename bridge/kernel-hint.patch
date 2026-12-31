@@ -1,0 +1,59 @@
+--- a/cudart64_12_unix.c
++++ b/cudart64_12_unix.c
+@@ -136,6 +136,12 @@
+ static uint64_t g_next_module_id = 1;
+ 
+ static KernelRec **g_func_map = NULL;
++/* Protected by g_lock, like g_func_map. Store indices, never pointers into
++ * modules. The table is a hint only, including when two functions collide. */
++static size_t g_func_hint[512];
++static void invalidate_func_hints(void) {
++    memset(g_func_hint, 0, sizeof(g_func_hint));
++}
+ static size_t g_func_map_count = 0, g_func_map_cap = 0;
+ 
+ static VarRec *g_vars = NULL;
+@@ -658,6 +664,7 @@
+             free_module_rec(g_modules[i]);
+         }
+         free(g_modules); g_modules = NULL; g_mod_count = g_mod_cap = 0;
++        invalidate_func_hints();
+         free(g_func_map); g_func_map = NULL; g_func_map_count = g_func_map_cap = 0;
+         for (size_t i = 0; i < g_var_count; ++i) {
+             free(g_vars[i].device_name);
+@@ -1111,6 +1118,7 @@
+             for (size_t f = 0; f < g_func_map_count; ++f) {
+                 if (g_func_map[f]->module_id != mid) g_func_map[w++] = g_func_map[f];
+             }
++            invalidate_func_hints();
+             g_func_map_count = w;
+             /* Remove any registered symbol vars belonging to this module */
+             size_t vw = 0;
+@@ -1132,8 +1140,18 @@
+ }
+ 
+ static KernelRec *lookup_kernel_by_host(uint64_t host_fun) {
++    /* Mix away common instruction alignment. Always check the full key.
++     * A miss uses the original first-match order, including duplicate keys. */
++    size_t slot = ((host_fun >> 4) ^ (host_fun >> 13) ^ (host_fun >> 22)) &
++                  (sizeof(g_func_hint) / sizeof(*g_func_hint) - 1);
++    size_t index = g_func_hint[slot] - 1;
++    if (index < g_func_map_count && g_func_map[index]->host_fun == host_fun)
++        return g_func_map[index];
+     for (size_t i = 0; i < g_func_map_count; ++i) {
+-        if (g_func_map[i]->host_fun == host_fun) return g_func_map[i];
++        if (g_func_map[i]->host_fun == host_fun) {
++            g_func_hint[slot] = i + 1;
++            return g_func_map[i];
++        }
+     }
+     return NULL;
+ }
+@@ -1163,6 +1181,7 @@
+         return 0;
+     }
+     if (!found->compile_ok) CUDA_TRACE("register %s: Metal compile FAILED, launches will error\n", dname);
++    invalidate_func_hints();
+     found->host_fun = a->host_fun;
+     int replaced = 0;
+     for (size_t i = 0; i < g_func_map_count; ++i) {
