@@ -1,0 +1,117 @@
+--- a/dlls/vcomp/main.c
++++ b/dlls/vcomp/main.c
+@@ -83,6 +83,10 @@
+     unsigned int            dynamic_type;
+     unsigned int            dynamic_begin;
+     unsigned int            dynamic_end;
++    unsigned int            dynamic_left;
++    unsigned int            dynamic_iterations;
++    unsigned int            dynamic_chunksize;
++    unsigned int            dynamic_step;
+ };
+ 
+ struct vcomp_team_data
+@@ -113,11 +117,8 @@
+ 
+     /* dynamic */
+     unsigned int            dynamic;
+-    unsigned int            dynamic_first;
+-    unsigned int            dynamic_last;
+-    unsigned int            dynamic_iterations;
+-    int                     dynamic_step;
+-    unsigned int            dynamic_chunksize;
++    /* High half: loop generation. Low half: unclaimed iterations. */
++    ULONGLONG               dynamic_cursor;
+ };
+ 
+ extern void CDECL _vcomp_fork_call_wrapper(void *wrapper, int nargs, void **args);
+@@ -1325,17 +1326,26 @@
+             type = VCOMP_DYNAMIC_FLAGS_GUIDED;
+         }
+ 
+-        EnterCriticalSection(&vcomp_section);
+         thread_data->dynamic++;
+         thread_data->dynamic_type = type;
++        thread_data->dynamic_begin = first;
++        thread_data->dynamic_end = last;
++        thread_data->dynamic_iterations = iterations;
++        thread_data->dynamic_step = step;
++        thread_data->dynamic_chunksize = chunksize;
++        if (num_threads == 1)
++        {
++            thread_data->dynamic_left = iterations;
++            return;
++        }
++
++        /* Serialize publication once per worker, never once per chunk. */
++        EnterCriticalSection(&vcomp_section);
+         if ((int)(thread_data->dynamic - task_data->dynamic) > 0)
+         {
+-            task_data->dynamic              = thread_data->dynamic;
+-            task_data->dynamic_first        = first;
+-            task_data->dynamic_last         = last;
+-            task_data->dynamic_iterations   = iterations;
+-            task_data->dynamic_step         = step;
+-            task_data->dynamic_chunksize    = chunksize;
++            task_data->dynamic = thread_data->dynamic;
++            __atomic_store_n(&task_data->dynamic_cursor,
++                             ((ULONGLONG)thread_data->dynamic << 32) | iterations, __ATOMIC_RELEASE);
+         }
+         LeaveCriticalSection(&vcomp_section);
+     }
+@@ -1360,26 +1370,39 @@
+     else if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_CHUNKED ||
+              thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED)
+     {
+-        unsigned int iterations = 0;
+-        EnterCriticalSection(&vcomp_section);
+-        if (thread_data->dynamic == task_data->dynamic &&
+-            task_data->dynamic_iterations != 0)
++        const unsigned int chunk = thread_data->dynamic_chunksize;
++        unsigned int remaining, iterations;
++        ULONGLONG cursor;
++
++        if (num_threads == 1)
+         {
+-            iterations = min(task_data->dynamic_iterations, task_data->dynamic_chunksize);
+-            if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED &&
+-                task_data->dynamic_iterations > num_threads * task_data->dynamic_chunksize)
++            remaining = thread_data->dynamic_left;
++            if (!remaining) return 0;
++            iterations = thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED
++                       ? remaining : min(remaining, chunk);
++            thread_data->dynamic_left -= iterations;
++        }
++        else
++        {
++            /* A faster worker may already be in a later nowait loop.
++             * Check the generation in the same atomic operation as the claim. */
++            cursor = __atomic_load_n(&task_data->dynamic_cursor, __ATOMIC_ACQUIRE);
++            do
+             {
+-                iterations = (task_data->dynamic_iterations + num_threads - 1) / num_threads;
+-            }
+-            *begin = task_data->dynamic_first;
+-            *end   = task_data->dynamic_first + (iterations - 1) * task_data->dynamic_step;
+-            task_data->dynamic_iterations -= iterations;
+-            task_data->dynamic_first      += iterations * task_data->dynamic_step;
+-            if (!task_data->dynamic_iterations)
+-                *end = task_data->dynamic_last;
++                remaining = (unsigned int)cursor;
++                if (cursor >> 32 != thread_data->dynamic || !remaining) return 0;
++                iterations = min(remaining, chunk);
++                if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED &&
++                    remaining > num_threads * chunk)
++                    iterations = (remaining + num_threads - 1) / num_threads;
++            } while (!__atomic_compare_exchange_n(&task_data->dynamic_cursor, &cursor, cursor - iterations,
++                                                   FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+         }
+-        LeaveCriticalSection(&vcomp_section);
++        *begin = thread_data->dynamic_begin +
++                 (thread_data->dynamic_iterations - remaining) * thread_data->dynamic_step;
++        *end = remaining == iterations ? thread_data->dynamic_end :
++               *begin + (iterations - 1) * thread_data->dynamic_step;
+         return iterations != 0;
+     }
+ 
+     return 0;

@@ -42,3 +42,25 @@ python3 "$REPO/tools/texture_lab/control.py" --next --visibility 16
 ```
 
 测试使用独立的临时 Wine 前缀。先核对递减、非整除尾块、零步长、单元素、引导式调度、并行嵌套、无屏障切换及索引覆盖，再计时 8 个线程各发起 4 次内层循环，每次领取 65,536 个单元素块。结果只反映调度开销。整项目复测没有稳定收益，未将补丁加入应用构建。
+
+## 多线程动态循环调度实验
+
+[schedule.patch](schedule.patch) 单独应用到原始 Wine 11.0 的 `dlls/vcomp/main.c`，与 solo.patch 二选一。沿用 [LGPL-2.1-or-later](../../bridge/memory/COPYING.LIB)。每个任务用一个 64 位原子值同时记录循环代次和剩余迭代数，避免较慢线程跨入后续 nowait 循环领取任务。只在初始化时使用全局锁，单成员团队在本线程领取。应用构建不使用这个补丁。
+
+使用 [Wine 构建脚本](../../bridge/memory/build.sh) 的校验值、工具链和 configure 选项。在两个独立目录解压源码，基准组不打补丁。实验组配置前在源码根目录运行第一条命令，再在两组各自的配置目录运行第二条。REPO 指向本仓库的绝对路径。
+
+```sh
+patch -F 0 -p1 < "$REPO/tools/texture_lab/schedule.patch"
+gmake -j6 dlls/vcomp/x86_64-windows/vcomp.dll dlls/vcomp/tests/x86_64-windows/vcomp_test.exe
+```
+
+用包含 clang、lld-link 的 LLVM 工具链和对应的 MinGW-w64 头文件、库构建独立测试程序。脚本会打印产物路径。
+
+```sh
+MINGW_HEADERS=/path/to/include MINGW_LIB=/path/to/x86_64-w64-mingw32/lib \
+  bash "$REPO/tools/texture_lab/build-schedule-test.sh"
+```
+
+仅在各自的临时 Wine 副本中替换 `lib/wine/x86_64-windows/vcomp.dll`。使用独立临时 WINEPREFIX，依次运行各组的 `vcomp_test.exe vcomp` 和 `schedule_test.exe`，无需连接扫描仪。检查退出码和 Wine 测试结果。后者先验证 128 轮无屏障切换、正反步长、尾块、嵌套及迭代覆盖，再以 178,615 个单元素块计时。每种线程数预热一次，输出三行 CSV，依次为线程数、轮次、微秒数。
+
+两组 Wine 测试均执行 32,446 项，其中 2 项标记 todo，0 项失败，另跳过 1 项。先测实验组，再测重编原库。1、2、12、30 线程下，原库三轮中位数分别为 2,156、29,967、45,511、199,039 微秒，实验组分别为 1,134、5,791、38,985、43,552 微秒。合成测试只反映领取分块的成本。[真实项目对照](../../docs/PERF-180.md)没有观察到建模耗时下降。
