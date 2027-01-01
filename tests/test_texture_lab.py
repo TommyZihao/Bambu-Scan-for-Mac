@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.texture_lab.control import control
+from tools.texture_lab.plan import audit, encode, run
 
 
 def event(message, worker=7):
@@ -74,6 +75,70 @@ class PhaseControlTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.drive(START)
         self.assertEqual(self.flag.read_bytes(), b'old')
+
+
+class PlanTests(unittest.TestCase):
+    limits = [24, 30, 16, 30, 30, 30, 30, 30]
+
+    def setUp(self):
+        def record(ms, text, service='MeshService.cpp:ApplyTexture'):
+            return f'[2026-01-01 00:00:00.{ms:03}] [info] [7] [{service}:1] {text}'
+
+        self.lines = [
+            record(1, 'Wrap Point Data 3 start, simplify:70', 'PointService.cpp:WrapData'),
+            record(2, 'Wrap Point Data 3 success', 'PointService.cpp:WrapData'),
+            record(3, 'Texture mesh data id 3 start'),
+            record(4, 'Texture data Param:color_image_enhancement: 2'),
+        ]
+        self.lines += [record(i*10, f'Wraptexture Progress Type: 65, Percentage: {x},',
+                              'WorkPoint.cpp:WrapTextureCallback')
+                       for i, x in enumerate((51.975, 54.45, 61.875, 66.825, 71.775, 76.725,
+                                              81.675, 89.1, 91.575, 100), 1)]
+        self.lines += ['local visibility detection cost: 10 ms', 'calc_optimal_view cost: 10 ms',
+                       'compute_local_color_param cost: 1 ms', 'optimize_seam_mesh_Rt cost: 9 ms',
+                       record(101, 'Texture mesh data id: 3 Success')]
+        self.trace = [f'00:00:00.{ms:03} set 7 30 {n}' for ms, n in
+                      zip((10, 30, 41, 50, 51, 52, 59, 80), self.limits)]
+
+    def test_encode(self):
+        self.assertEqual(encode(3, self.limits), b'00032430163030303030')
+        for i, values in [(0, self.limits), (10000, self.limits), (1, [30]*7), (1, [32]*8)]:
+            with self.assertRaises(ValueError):
+                encode(i, values)
+
+    def test_validate_calls(self):
+        self.assertEqual(audit(self.lines, self.trace, self.limits)['texture_ms'], 98)
+        for calls in [self.trace[:-1], self.trace + self.trace[:1],
+                      [self.trace[0].replace('010', '021')] + self.trace[1:],
+                      [self.trace[0].replace('set 7', 'set 8')] + self.trace[1:],
+                      [self.trace[0].replace('24', '16')] + self.trace[1:],
+                      self.trace[:3] + self.trace[3:6][::-1] + self.trace[6:]]:
+            with self.assertRaises(ValueError):
+                audit(self.lines, calls, self.limits)
+        for data in [self.lines[:-1], self.lines * 2, self.lines[:4] + self.lines[5:]]:
+            with self.assertRaises(ValueError):
+                audit(data, self.trace, self.limits)
+
+    def test_isolation_and_disarm(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            root = Path(temp).resolve()
+            work = root / 'work'
+            work.mkdir()
+            (root / 'test.log').touch()
+            (root / 'isolated.sb').touch()
+            with self.assertRaises(ValueError):
+                run(root, 1, self.limits, 0)
+            drive = root / 'wine/dosdevices/d:'
+            drive.parent.mkdir(parents=True)
+            drive.symlink_to(work)
+            with self.assertRaises(TimeoutError):
+                run(root, 1, self.limits, 0)
+            flag = work / 'phase.txt'
+            self.assertFalse(flag.exists())
+            flag.write_bytes(b'old')
+            with self.assertRaises(FileExistsError):
+                run(root, 1, self.limits, 0)
+            self.assertEqual(flag.read_bytes(), b'old')
 
 
 if __name__ == '__main__':
