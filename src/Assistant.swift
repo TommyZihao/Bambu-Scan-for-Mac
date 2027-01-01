@@ -107,7 +107,7 @@ struct Dashboard: View {
             HStack(spacing:12) {
                 Image(nsImage:NSApplication.shared.applicationIconImage).resizable().frame(width:50,height:50)
                 VStack(alignment:.leading,spacing:4) {
-                    Text("S1 扫描助手 · 候选 21").font(.system(size:23,weight:.bold))
+                    Text("S1 扫描助手 · 1.8.0").font(.system(size:23,weight:.bold))
                     Text("\(Runtime.metal?.name ?? "Mac")  ·  \(Runtime.ram) GB  ·  v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                         .font(.callout).foregroundStyle(.secondary)
                 }
