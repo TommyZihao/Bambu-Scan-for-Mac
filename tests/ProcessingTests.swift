@@ -34,6 +34,35 @@ import Foundation
         func read() -> Processing? { Processing.read(base:base,since:t.addingTimeInterval(-1),now:t) }
         try Data((String(repeating:"a",count:530000) + "\n" + finish).utf8).write(to:file)
         precondition(read()?.percent == 88)
+        var reads: [Int] = []
+        func measured() -> Processing? {
+            reads = []
+            return Processing.read(base:base,since:t.addingTimeInterval(-1),now:t) { reads.append($0) }
+        }
+        precondition(measured()?.percent == 88 && reads == [16 * 1024])
+        let padding = String(repeating:"x", count:530000) + "\n"
+        // A record can straddle the small read, including either boundary of its timestamp.
+        for split in [0, 3, 32, finish.utf8.count - 1, finish.utf8.count] {
+            let suffix = String(repeating:"z",count:16 * 1024 - finish.utf8.count + split)
+            try Data((padding + finish + suffix).utf8).write(to:file)
+            precondition(measured()?.percent == 88 && reads.reduce(0,+) == 512 * 1024)
+        }
+        // A later transition, even just across the split, invalidates older progress.
+        let transition = header + "[WorkScan.cpp:SetScanStatus:1571] Scan status changed from 0 to 1\n"
+        try Data((padding + finish + transition + String(repeating:"z",count:16350)).utf8).write(to:file)
+        precondition(measured() == nil && reads.reduce(0,+) == 512 * 1024)
+        try Data((padding + finish + transition).utf8).write(to:file)
+        precondition(measured() == nil && reads == [16 * 1024])
+        try Data((padding + finish).utf8).write(to:file)
+        let truncated = Processing.read(base:base,since:t.addingTimeInterval(-1),now:t) { _ in
+            try! Data().write(to:file)
+        }
+        precondition(truncated == nil)
+        try Data((padding + finish).utf8).write(to:file)
+        let replaced = Processing.read(base:base,since:t.addingTimeInterval(-1),now:t) { _ in
+            try! Data(finish.utf8).write(to:file,options:.atomic)
+        }
+        precondition(replaced == nil)
         try Data((finish + String(repeating:"a",count:530000)).utf8).write(to:file)
         precondition(read() == nil)
         try FileManager.default.removeItem(at:file)

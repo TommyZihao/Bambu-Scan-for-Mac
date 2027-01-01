@@ -27,7 +27,8 @@ struct Processing: Equatable, Sendable {
         "[ScanService.cpp:FinishScan:", "[WorkScan.cpp:FinishScan:", "[MeshService.cpp:ApplyTexture:"
     ].map { Data($0.utf8) }
 
-    static func read(base: URL, since launch: Date?, now: Date) -> Self? {
+    static func read(base: URL, since launch: Date?, now: Date,
+                     onRead: ((Int) -> Void)? = nil) -> Self? {
         guard let launch else { return nil }
         let file = base.appendingPathComponent("Logs/wine.log")
         guard file.path == file.resolvingSymlinksInPath().path else { return nil }
@@ -36,20 +37,43 @@ struct Processing: Equatable, Sendable {
         defer { close(fd) }
         var before = stat(), after = stat()
         guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size > 0 else { return nil }
+        // A busy job usually reports near EOF. Fetch the rest of the bounded
+        // window only across long gaps. Anchor both reads to the original EOF.
         let count = min(512 * 1024, Int(before.st_size))
-        let offset = before.st_size - off_t(count)
-        var data = Data(count: count)
-        guard data.withUnsafeMutableBytes({ pread(fd, $0.baseAddress, count, offset) }) == count,
-              lstat(file.path, &after) == 0, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
-              after.st_size >= before.st_size else { return nil }
-        if offset > 0 {
-            guard let lf = data.firstIndex(of: 10) else { return nil }
-            data = data[(lf + 1)...]
+        let tailCount = min(count, 16 * 1024)
+        func readBlock(_ length: Int, at offset: off_t) -> Data? {
+            var bytes = Data(count: length)
+            guard bytes.withUnsafeMutableBytes({ pread(fd, $0.baseAddress, length, offset) }) == length else { return nil }
+            onRead?(length)
+            return bytes
         }
-        return parse(data, since: launch, now: now)
+        func lines(_ bytes: Data, offset: off_t) -> Data {
+            guard offset > 0 else { return bytes }
+            guard let lf = bytes.firstIndex(of: 10) else { return Data() }
+            return bytes[(lf + 1)...]
+        }
+        let tailOffset = before.st_size - off_t(tailCount)
+        guard let tail = readBlock(tailCount, at: tailOffset) else { return nil }
+        var data = lines(tail, offset: tailOffset)
+        var marker = latestMarker(data)
+        // Even a cancellation or expired callback supersedes all older progress.
+        if marker == nil && count > tailCount {
+            let offset = before.st_size - off_t(count)
+            guard var prefix = readBlock(count - tailCount, at: offset) else { return nil }
+            prefix.append(tail)
+            data = lines(prefix, offset: offset)
+            marker = latestMarker(data)
+        }
+        guard lstat(file.path, &after) == 0, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+              after.st_size >= before.st_size else { return nil }
+        return decode(data, marker: marker, since: launch, now: now)
     }
 
     static func parse(_ data: Data, since launch: Date, now: Date) -> Self? {
+        decode(data, marker: latestMarker(data), since: launch, now: now)
+    }
+
+    private static func latestMarker(_ data: Data) -> (Int, Int)? {
         guard let end = data.lastIndex(of: 10) else { return nil }
         var start = data.startIndex
         var kind: Int?
@@ -59,7 +83,11 @@ struct Processing: Equatable, Sendable {
                 kind = index
             }
         }
-        guard let kind, let lf = data[start...].prefix(1024).firstIndex(of: 10) else { return nil }
+        return kind.map { (start, $0) }
+    }
+
+    private static func decode(_ data: Data, marker: (Int, Int)?, since launch: Date, now: Date) -> Self? {
+        guard let (start, kind) = marker, let lf = data[start...].prefix(1024).firstIndex(of: 10) else { return nil }
         let header = data[..<start].suffix(128)
         let first = header.lastIndex(of: 10).map { $0 + 1 } ?? header.startIndex
         guard let row = String(data: data[first..<lf], encoding: .utf8),
