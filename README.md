@@ -4,11 +4,17 @@
 
 **拓竹 S1 三维扫描仪的 Mac 启动助手**。在 Apple 芯片 Mac 上准备兼容环境、启动 Bambu Scan、查看设备和运行负载，并在本机备份和恢复项目。
 
-[下载 1.5.2 正式版 DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.2) · [安装步骤](#第一次使用) · [无线连接](docs/HOTSPOT.md) · [实测报告](docs/TESTING.md)
+[下载 1.8.0 正式版 DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.8.0/S1-Scan-for-Mac-1.8.0-arm64.dmg) · [校验值与发布说明](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.8.0) · [安装步骤](#第一次使用) · [无线连接](docs/HOTSPOT.md) · [实测报告](docs/TESTING.md)
 
 **日常扫描建议用 USB 3 数据线直连 Mac，在「总览」选「均衡优化」启动 Bambu Scan。**
 
-**1.5.2 正式版（构建 19）** 支持查看建模进度，改进简体中文项目名兼容性、蓝光标记点提醒和无线连接记录的读取效率。
+**1.8.0 正式版（构建 22）** 新增「版本」页，改进均衡优化的 GPU 模块加载和任务提交，减少助手读取建模进度时的日志开销。
+
+- 在「版本」核对本次握手确认的 S1 固件、客户端和 macport，查看[兼容性及本地客户端副本说明](docs/COMPATIBILITY.md)。升级固件前请先保存项目，助手不会刷写设备。
+- 均衡优化复用计算函数的查找结果。此改动不调整扫描精度、点距或同步顺序。两份真实项目的贴图线程实验未观察到稳定提速，因此继续使用原有调度。详见[测试条件与各阶段计时](docs/PERF-180.md)。
+- 助手按需读取日志末尾，在 140 次进度回放中显示结果一致，读取请求总量减少约 80%。该比例仅适用于助手查询日志。
+
+**1.5.2（构建 19）** 支持查看建模进度，改进简体中文项目名兼容性、蓝光标记点提醒和无线连接记录的读取效率。
 
 - 在「总览」或「连接」查看完成扫描、生成网格、贴图、导出 OBJ 的最近上报值。大项目有时会几分钟没有新进度，达到 100% 后仍需在 Bambu Scan 核对并保存。助手不会自动中止处理。
 - Mac 首选语言为简体中文时，「均衡优化」和「稳健编译」仅为本次启动设置中文路径兼容。请先保存并退出旧窗口，再从助手启动。建议保留默认名称，避免使用表情或生僻字。「原版设置」下建议使用英文和数字。
@@ -24,9 +30,9 @@
 
 先在 Bambu Scan 完成并保存项目，等备份结束，正常退出 Bambu Scan 和助手。
 
-- **使用 1.4.0、1.5.0 或 1.5.1 正式版**　将新版「S1 扫描助手」拖到“应用程序”，替换同名旧助手。正式版沿用原有偏好，匹配版本的 macport 和 Windows 程序无需重新安装。
+- **使用 1.4.0 或 1.5.x 正式版**　将新版「S1 扫描助手」拖到“应用程序”，替换同名旧助手。正式版沿用原有偏好，匹配版本的 macport 和 Windows 程序无需重新安装。
 - **使用过预览版**　正式版和预览版的偏好设置独立。请在正式版核对启动配置、自动启动和自动备份开关。两个助手共用扫描程序、账号、项目和备份，**请勿同时运行**。
-- **需要回退**　先保存项目并退出两款程序，再下载 [1.5.1 正式版和校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.1)，核对后替换助手。保留项目与备份目录。
+- **需要回退**　先保存项目并退出两款程序，再下载 [1.5.2 正式版和校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/tag/v1.5.2)，核对后替换助手。保留项目与备份目录。
 
 按住 Option 打开助手，可跳过本次自动启动。只想切回有线时，保存并退出 Bambu Scan，接回 USB 3 数据线，从助手「总览」重新启动即可。
 
@@ -34,10 +40,10 @@
 
 需要 Apple 芯片、macOS 26 或以上、Metal 3 和 [Rosetta 2](https://support.apple.com/zh-cn/102527)。建议预留至少 20 GB 可用空间，处理大项目需要更多。
 
-1. 下载 [DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg) 和[校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.5.2/S1-Scan-for-Mac-1.5.2-arm64.dmg.sha256)，放在同一目录。在该目录运行以下命令。看到 `OK` 后，打开 DMG，把 **S1 扫描助手** 拖到“应用程序”，推出磁盘映像后打开助手。
+1. 下载 [DMG](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.8.0/S1-Scan-for-Mac-1.8.0-arm64.dmg) 和[校验文件](https://github.com/TommyZihao/Bambu-Scan-for-Mac/releases/download/v1.8.0/S1-Scan-for-Mac-1.8.0-arm64.dmg.sha256)，放在同一目录。在该目录运行以下命令。看到 `OK` 后，打开 DMG，把 **S1 扫描助手** 拖到“应用程序”，推出磁盘映像后打开助手。
 
    ```sh
-   shasum -a 256 -c S1-Scan-for-Mac-1.5.2-arm64.dmg.sha256
+   shasum -a 256 -c S1-Scan-for-Mac-1.8.0-arm64.dmg.sha256
    ```
 
 2. 助手和社区兼容层使用本机临时签名，未经 Apple 公证。请先核对来源，确认信任后按 [Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445) 单独允许应用。无需关闭系统安全检查。
@@ -48,6 +54,8 @@
 ### 已有实测覆盖了哪些情况
 
 以下记录来自一台 M3 Max、48 GB 内存的 Mac 和一台 S1。各次试验的安装版本、扫描方式和参数不同。
+
+**1.8.0 构建 22**　从 DMG 安装后，有线红外彩色扫描累计约 142 秒，记录 2,172 个不同点云帧，机身两次、电脑一次暂停均在线确认。首次连接经历一次重试，采集期间有过短暂跟踪丢失，随后恢复。已完成建网、贴图、保存和重新打开。此构建未复测蓝光、无线、三分钟连续长扫或导出。[实测范围](docs/TESTING.md#180-构建-22-的有线实测)
 
 **1.5.2 验证**　预览 18 在有线红外彩色扫描中完成了中文项目命名、暂停续扫、建网、贴图、导出和重新打开。构建 19 新增的进度显示用实扫日志回放验证。[测试范围](docs/TESTING.md#152-正式版的发布验证)
 
@@ -99,8 +107,6 @@ DMG 包含助手、从源码编译的轻量无线启动器 S1 Wireless Lab、三
 
 ## 启动配置
 
-1.8.0 候选 21 在均衡优化中加入计算函数索引，减少模块加载和任务提交时的重复查找。详见[性能对照与真机测试计划](docs/PERF-180.md)。上方正式版下载仍为 1.5.2。
-
 默认选 **自动**。通过版本和环境检查后，统一内存达到 32 GiB 且独立组件可用或可准备时选择均衡优化，其余情况优先稳健编译。前置检查未通过时自动启动会暂停，请按体检提示处理。这是保守的启动策略，尚未在全部机型上比较。升级时保留已有的手动配置。
 
 打开 **打开助手时启动 Bambu Scan** 后，下次双击助手就会按所选配置启动。按住 Option 打开可临时跳过。若 Bambu Scan 已在运行，助手只显示状态。此开关默认关闭。
@@ -137,6 +143,8 @@ DMG 包含助手、从源码编译的轻量无线启动器 S1 Wireless Lab、三
 
 ## 遇到问题
 
+**项目名粘贴不上**　在 macOS 里用 ⌘C 复制纯文本，点进 Bambu Scan 的项目名输入框，尝试 **Control + V** 或右键菜单里的「粘贴」。默认 Wine 环境没有把 Command 映射为 Ctrl。仍无法粘贴时，可先手动输入简短名称或保留自动命名，避免为了改名中断扫描。
+
 - **长扫后提示「等待状态更新」**。助手在日志末尾 4 MiB 核对工具栏状态。未接 USB 且工具栏记录仍在线时，助手最多回查 12 MiB 的无线握手记录。仅凭旧握手无法判断当前是否在线。先看 Bambu Scan 的实时预览和点云是否仍在更新，扫描期间请勿拔线。
 - **能看到 USB 但设备未上线**。前者来自 macOS 的 USB 设备列表，后者来自 Bambu Scan 最近的状态记录。等待握手和自动重试。持续失败时，先保存退出，检查线缆、配件权限和设备电源，关闭占用扫描仪的其他程序，再启动一次。
 - **有激光帧但没有点云**。先让多个标记点同时入镜，在已识别区域停稳，再缓慢移动。激光帧率衡量重建输入，无法独立反映跟踪质量。
@@ -158,7 +166,7 @@ curl -fL https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz -o build/wine-1
 ./package.sh
 ```
 
-只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.5.2-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
+只构建应用可用 `./build.sh`，生成位置记录在 `build/app-path`。DMG 和校验文件位于 `dist/`。打包仅从源码构建，无需本机已有扫描项目。打包会先验证只读挂载的映像和复制后的应用，拒绝覆盖同名输出。可用 `python3 -B scripts/release.py verify dist/S1-Scan-for-Mac-1.8.0-arm64.dmg` 复查。在“应用程序”安装正式版后，也可以运行以下命令。
 
 ```sh
 helper="/Applications/S1 扫描助手.app/Contents/MacOS/S1ScanHelper"
